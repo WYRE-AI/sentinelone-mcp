@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Bump vite to 8.4.3 (via lockfile refresh) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).
+
 ### Added
 - Initial release: multitenant Streamable HTTP wrapper around `sentinel-one/purple-mcp`.
 - Fastify proxy on `:8080` exposing `POST /mcp` and `GET /health`.
