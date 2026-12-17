@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Default `IDLE_EVICT_MS` raised from 15 min to 60 min so a spawned purple-mcp child stays warm longer between requests, reducing how often a request pays purple-mcp's ~10s cold start (which can exceed the gateway's per-vendor tool-fetch timeout and briefly hide SentinelOne tools).
+- Release images are now signed with cosign keyless signing (Sigstore, GitHub OIDC), by digest. The release workflow pin moves to `WYRE-AI/reusable-workflows@4c8ca03`, and the caller grants `actions: read` where it was missing. See "Verifying the image" in the README.
 
 ### Added
 - `MAX_CHILDREN` env-overridable cap (default 50) on the number of distinct concurrent purple-mcp tenant children. Without a cap, a burst of distinct tenants could spawn unbounded child processes, each with a real memory/CPU footprint, risking resource exhaustion for the whole gateway. When at capacity, a new-tenant spawn is rejected with a clear `502`/`-32002` error (same shape as existing spawn-failure errors) rather than evicting an existing child — there's no in-flight/"busy" tracking on `TenantChild` yet, so an LRU-style evict-to-make-room could kill a child mid-flight on a concurrent request from that same tenant. `GET /health` now also reports `maxTenants` alongside `tenants`.
