@@ -113,7 +113,10 @@ cosign verify "$IMAGE@$DIGEST" \
 ```
 
 Deploy by the `@sha256:...` digest, not a tag. Each release's workflow summary
-prints the digest and this command with the values filled in.
+prints the digest and the base `cosign verify` command; add
+`--certificate-github-workflow-ref refs/heads/main` and
+`--certificate-github-workflow-trigger push` (as shown above) to pin verification
+to `main` push releases.
 
 ## License
 
