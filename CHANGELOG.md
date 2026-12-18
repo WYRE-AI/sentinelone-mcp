@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Idle-sweep eviction now escalates from SIGTERM to SIGKILL like capacity eviction, and keeps retrying SIGKILL on an evicted child that has not exited, so its slot is not held forever.
 - A caller that disconnects while waiting in the cold-start queue, or while waiting for an evicted child to exit, is dropped without spawning or evicting a child for it, and the cold-start permit goes to the next waiter.
 - A queued cold start shared by several callers for the same tenant is also dropped as soon as its last remaining caller disconnects, freeing its slot and its place in the queue.
+- `SPAWN_QUEUE_TIMEOUT_MS` (default `20000`) bounds how long a request waits for evicted children to exit and in the cold-start queue. When the budget runs out, the caller gets `503` with `Retry-After: 5` (JSON-RPC `-32005`, retryable) and no child is started for it.
+- A new tenant at capacity now reserves its least-recently-used idle victim but evicts it only once its own cold start is about to proceed, so a caller that disconnects or runs out of budget while queued no longer costs another tenant its warm child.
+- After the bounded wait for evicted children to exit, a new tenant is rejected instead of evicting another warm idle child while earlier evictions are still exiting.
 
 ### Security
 

@@ -186,9 +186,28 @@ const children = new Map<string, TenantChild>();
  * until their 'exit' event fires.
  */
 const retiring = new Set<TenantChild>();
-/** Slots charged against MAX_CHILDREN: cached children plus retiring ones. */
+/**
+ * Idle children chosen as eviction victims by a cold start that is still
+ * queued. They stay warm and routable until that cold start is about to
+ * proceed, so a caller that gives up while queued costs nobody a cold start.
+ * They count toward MAX_CHILDREN while reserved.
+ */
+const pendingVictims = new Set<TenantChild>();
+/**
+ * Slots charged against MAX_CHILDREN: cached children, retiring ones, and
+ * children reserved for eviction by queued cold starts.
+ */
 function occupiedSlots(): number {
-  return children.size + retiring.size;
+  let reservedStillCached = 0;
+  for (const v of pendingVictims) {
+    for (const c of children.values()) {
+      if (c === v) {
+        reservedStillCached++;
+        break;
+      }
+    }
+  }
+  return children.size + retiring.size - reservedStillCached;
 }
 /** Set by shutdown so a spawn still in allocatePort does not outlive the process. */
 let shuttingDown = false;
@@ -200,6 +219,12 @@ interface SpawnWaiter {
   reject: (err: unknown) => void;
   /** Set once the waiter gave up (caller disconnected) before being served. */
   cancelled: boolean;
+  /**
+   * The creating caller stopped waiting (queue budget exhausted) but other
+   * callers still need the child: the start continues in the background.
+   */
+  detached: boolean;
+  onDetachedPermit?: () => void;
 }
 const spawnWaiters: SpawnWaiter[] = [];
 
@@ -217,7 +242,8 @@ class SpawnCancelledError extends Error {
 async function acquireSpawnSlot(
   cancelled?: () => boolean,
   signal?: AbortSignal,
-  subscribe?: (recheck: () => void) => () => void,
+  subscribe?: (recheck: () => void, waiter: SpawnWaiter) => () => void,
+  deadline?: number,
 ): Promise<void> {
   if (cancelled?.()) throw new SpawnCancelledError();
   if (activeSpawns < maxConcurrentSpawns()) {
@@ -225,7 +251,7 @@ async function acquireSpawnSlot(
     return;
   }
   await new Promise<void>((resolve, reject) => {
-    const waiter: SpawnWaiter = { resolve, reject, cancelled: false };
+    const waiter: SpawnWaiter = { resolve, reject, cancelled: false, detached: false };
     spawnWaiters.push(waiter);
     const onGone = () => {
         if (waiter.cancelled) return;
@@ -241,7 +267,43 @@ async function acquireSpawnSlot(
     };
     signal?.addEventListener("abort", onGone, { once: true });
     let unsubscribe: (() => void) | undefined;
-    unsubscribe = subscribe?.(onGone);
+    unsubscribe = subscribe?.(onGone, waiter);
+    // Queue budget: leave the queue when the deadline passes, unless another
+    // caller for the same tenant still needs this child.
+    let budgetTimer: NodeJS.Timeout | undefined;
+    if (deadline !== undefined) {
+      budgetTimer = setTimeout(() => {
+        if (waiter.cancelled) return;
+        const i = spawnWaiters.indexOf(waiter);
+        // Not queued any more: the permit was already handed to this waiter.
+        if (i < 0) return;
+        if (cancelled && !cancelled()) {
+          // Another caller for this tenant still needs the child: keep the
+          // queued start, but stop waiting on behalf of this caller.
+          waiter.detached = true;
+          reject(new SpawnQueueTimeoutError(Math.max(0, Date.now() - (deadline - spawnQueueTimeoutMs()))));
+          return;
+        }
+        spawnWaiters.splice(i, 1);
+        waiter.cancelled = true;
+        unsubscribe?.();
+        reject(new SpawnQueueTimeoutError(Math.max(0, Date.now() - (deadline - spawnQueueTimeoutMs()))));
+      }, Math.max(0, deadline - Date.now()));
+      budgetTimer.unref();
+    }
+    const clearBudget = () => {
+      if (budgetTimer) clearTimeout(budgetTimer);
+    };
+    const origResolve = waiter.resolve;
+    waiter.resolve = () => {
+      clearBudget();
+      origResolve();
+    };
+    const origReject = waiter.reject;
+    waiter.reject = (err) => {
+      clearBudget();
+      origReject(err);
+    };
   });
 }
 
@@ -249,9 +311,38 @@ function releaseSpawnSlot(): void {
   // Hand the permit to the next waiter still in the queue.
   const next = spawnWaiters.shift();
   if (next) {
-    next.resolve();
+    if (next.detached && next.onDetachedPermit) {
+      next.onDetachedPermit();
+    } else {
+      next.resolve();
+    }
   } else {
     activeSpawns = Math.max(0, activeSpawns - 1);
+  }
+}
+
+/**
+ * Budget for the time one request may spend waiting before its own cold
+ * start can proceed: waiting for evicted children to exit plus waiting in
+ * the cold-start queue. When it runs out the caller gets 503 + Retry-After.
+ * Default 20 s: Conduit gives SentinelOne tool calls 90 s
+ * (toolCallTimeoutMs), and a normal purple-mcp cold start takes a few
+ * seconds, so queue wait plus startup stays well inside the deadline.
+ */
+const DEFAULT_SPAWN_QUEUE_TIMEOUT_MS = 20_000;
+function spawnQueueTimeoutMs(): number {
+  const raw = process.env.SPAWN_QUEUE_TIMEOUT_MS;
+  if (raw == null || raw.trim() === "") return DEFAULT_SPAWN_QUEUE_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) return DEFAULT_SPAWN_QUEUE_TIMEOUT_MS;
+  return n;
+}
+
+class SpawnQueueTimeoutError extends Error {
+  constructor(waitedMs: number) {
+    super(
+      `SentinelOne MCP server is busy starting other tenants (waited ${waitedMs} ms); retry shortly`,
+    );
   }
 }
 
@@ -446,7 +537,7 @@ function waitForAnyRetiringExit(ms: number): Promise<void> {
 function findLruIdleChild(): TenantChild | null {
   let victim: TenantChild | null = null;
   for (const child of children.values()) {
-    if (!child.booted || child.inFlight > 0) continue;
+    if (!child.booted || child.inFlight > 0 || pendingVictims.has(child)) continue;
     if (!victim || child.lastUsed < victim.lastUsed) {
       victim = child;
     }
@@ -482,20 +573,36 @@ async function getOrSpawnChild(
   callerSignal?: AbortSignal,
 ): Promise<TenantChild> {
   const credHash = hashCreds(token, baseUrl);
+  // One budget covers this request's waits before its own cold start can
+  // proceed: the evicted-child exit wait and the cold-start queue.
+  const budgetStart = Date.now();
+  const budgetMs = spawnQueueTimeoutMs();
+  const budgetDeadline = budgetStart + budgetMs;
   let existing = children.get(credHash);
   if (!existing && retiring.size > 0 && occupiedSlots() >= maxChildren()) {
     // Evicted children that have not exited yet still hold their slots. Give
-    // them a bounded time to exit before deciding whether to evict or reject.
-    const deadline = Date.now() + RETIRING_WAIT_MS;
+    // them a bounded time (at most the remaining budget) to exit before
+    // deciding whether to evict or reject.
+    const deadline = Math.min(Date.now() + RETIRING_WAIT_MS, budgetDeadline);
     while (
       retiring.size > 0 &&
       occupiedSlots() >= maxChildren() &&
       !children.has(credHash) &&
-      Date.now() < deadline
+      Date.now() < deadline &&
+      !callerGone?.()
     ) {
       await waitForAnyRetiringExit(Math.max(1, deadline - Date.now()));
     }
     existing = children.get(credHash);
+    if (
+      !existing &&
+      !callerGone?.() &&
+      retiring.size > 0 &&
+      occupiedSlots() >= maxChildren() &&
+      Date.now() >= budgetDeadline
+    ) {
+      throw new SpawnQueueTimeoutError(Date.now() - budgetStart);
+    }
   }
   // The caller left while waiting for evicted children to exit: don't evict
   // or spawn anything for it.
@@ -519,41 +626,63 @@ async function getOrSpawnChild(
       if (callerGone?.()) onJoinerGone();
     }
     // The cached child may still be in its cold start. Wait for that spawn
-    // instead of proxying to a port that is not listening yet.
+    // instead of proxying to a port that is not listening yet, but no longer
+    // than this caller's own queue budget.
+    let budgetTimer: NodeJS.Timeout | undefined;
+    let joinerTimedOut = false;
     try {
-      await existing.ready;
+      if (!joined.booted) {
+        await Promise.race([
+          existing.ready,
+          new Promise<never>((_, reject) => {
+            budgetTimer = setTimeout(() => {
+              if (joined.booted) return;
+              joinerTimedOut = true;
+              reject(new SpawnQueueTimeoutError(Date.now() - budgetStart));
+            }, Math.max(0, budgetDeadline - Date.now()));
+            budgetTimer.unref();
+          }),
+        ]);
+      } else {
+        await existing.ready;
+      }
       return existing;
     } catch (err) {
       existing.inFlight = Math.max(0, existing.inFlight - 1);
-      if (markedGone) existing.goneWaiters = Math.max(0, existing.goneWaiters - 1);
+      if (joinerTimedOut && !joined.booted) {
+        // This joiner no longer needs the child; its inFlight is released
+        // above. If nobody is left, a queued start is dropped.
+        joined.recheckQueued?.();
+      }
+      if (markedGone) joined.goneWaiters = Math.max(0, joined.goneWaiters - 1);
       throw err;
     } finally {
+      if (budgetTimer) clearTimeout(budgetTimer);
       callerSignal?.removeEventListener("abort", onJoinerGone);
     }
   }
 
   // Cache miss: we're about to spawn a NEW tenant child. If we're already at
-  // capacity, evict the least-recently-used booted idle child (inFlight === 0)
-  // so multi-tenant traffic on small containers (e.g. 0.5Gi) rotates cleanly
-  // without OOM-thrashing or killing an in-flight request. If every child is
-  // still starting or actively serving a request, reject with 502.
+  // capacity, reserve the least-recently-used booted idle child (inFlight ===
+  // 0) as the eviction victim so multi-tenant traffic on small containers
+  // (e.g. 0.5Gi) rotates cleanly without OOM-thrashing or killing an in-flight
+  // request. The victim stays warm and routable until this cold start is
+  // actually about to proceed (permit acquired, callers still there). If every
+  // child is still starting or actively serving a request, reject with 502.
   const max = maxChildren();
   let victim: TenantChild | null = null;
   // Retiring children (evicted, exit not yet observed) still count: they hold
-  // memory until they exit.
+  // memory until they exit. If they still hold slots after the bounded wait,
+  // reject instead of evicting another warm child on top of them.
   if (occupiedSlots() >= max) {
-    // If retiring children alone fill the budget, don't evict a live idle
-    // child on top of them; wait for those exits instead.
-    victim = retiring.size >= max ? null : findLruIdleChild();
+    victim =
+      retiring.size + pendingVictims.size > 0 ? null : findLruIdleChild();
     if (!victim) {
       throw new Error(
-        `Tenant capacity limit reached (${max} concurrent SentinelOne tenants); try again shortly`,
+        "Tenant capacity limit reached (" + max + " concurrent SentinelOne tenants); try again shortly",
       );
     }
-    process.stderr.write(
-      `[s1:${victim.credHash}] evicting LRU idle child to make room for ${credHash}\n`,
-    );
-    forgetChild(victim.credHash, victim);
+    pendingVictims.add(victim);
   }
 
   // Reserve the slot synchronously, before any await. Otherwise two callers
@@ -577,43 +706,27 @@ async function getOrSpawnChild(
   let acquiredSpawnSlot = false;
   // Set when a retained still-starting child takes over the spawn permit.
   let spawnSlotHandedOff = false;
-  try {
-    if (victim) {
-      // Never launch the replacement while the evicted child may still hold
-      // its memory. Keep the victim charged against the cap until it exits.
-      watchRetiringExit(victim);
-      if (!(await terminateAndWait(victim))) {
-        process.stderr.write(
-          `[s1:${victim.credHash}] evicted child did not exit after SIGKILL; refusing replacement for ${credHash}\n`,
-        );
-        keepKillingUntilExit(victim);
-        throw new Error(
-          `Tenant capacity limit reached (${max} concurrent SentinelOne tenants): evicted child has not exited; try again shortly`,
-        );
-      }
-      retiring.delete(victim);
-    }
-    // Drop a caller that left while queued (or while the victim exited)
-    // before starting a child nobody will use. Another caller for the same
-    // tenant that joined meanwhile still needs the child.
-    const abandoned = () =>
-      !!callerGone?.() && child.inFlight - child.goneWaiters <= 1;
-    if (abandoned()) throw new SpawnCancelledError();
-    await acquireSpawnSlot(abandoned, callerSignal, (recheck) => {
-      child.recheckQueued = recheck;
-      return () => {
-        if (child.recheckQueued === recheck) child.recheckQueued = null;
-      };
-    });
-    child.recheckQueued = null;
-    acquiredSpawnSlot = true;
-    if (abandoned()) throw new SpawnCancelledError();
-    waitUntilReady = await launchChild(child, token, baseUrl);
-    await waitUntilReady();
-    pending.resolve();
-    return child;
-  } catch (err) {
-    child.inFlight = Math.max(0, child.inFlight - 1);
+  // Set once the reserved victim has been evicted for this cold start.
+  let victimEvicted = false;
+  const releaseVictim = () => {
+    if (victim && !victimEvicted) pendingVictims.delete(victim);
+  };
+  // Set when the creating caller stopped waiting (queue budget exhausted)
+  // while other callers for this tenant still need the child. The start then
+  // continues in the background and settles `pending` for those callers.
+  let detached = false;
+  // Callers still connected that need this start. The creating caller counts
+  // unless it disconnected or gave up on its queue budget.
+  const liveCallers = () =>
+    child.inFlight - child.goneWaiters - (!detached && callerGone?.() ? 1 : 0);
+  const abandoned = () =>
+    detached ? liveCallers() <= 0 : !!callerGone?.() && child.inFlight - child.goneWaiters <= 1;
+
+  const failStart = (err: unknown): void => {
+    // The creating caller's own inFlight is released here unless it already
+    // stopped waiting (detached) — its catch did that.
+    if (!detached) child.inFlight = Math.max(0, child.inFlight - 1);
+    releaseVictim();
     if (
       err instanceof Error &&
       err.message.startsWith("purple-mcp child did not become ready within") &&
@@ -626,7 +739,7 @@ async function getOrSpawnChild(
       const followUp = deferredReady();
       child.ready = followUp.promise;
       pending.reject(err);
-      process.stderr.write(`[s1:${credHash}] keeping still-starting child after ready timeout\n`);
+      process.stderr.write("[s1:" + credHash + "] keeping still-starting child after ready timeout\n");
       // The child keeps starting, so it keeps its spawn permit until the
       // follow-up wait ends (ready, exited, or second timeout + kill).
       const handOff = acquiredSpawnSlot;
@@ -635,31 +748,154 @@ async function getOrSpawnChild(
         .then(followUp.resolve, (followUpError) => {
           followUp.reject(followUpError);
           if (!signalChild(child, "SIGKILL")) {
-            process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
+            process.stderr.write("[s1:" + credHash + "] failed to kill child after spawn error\n");
           }
           forgetChild(credHash, child);
         })
         .finally(() => {
           if (handOff) releaseSpawnSlot();
         });
-      throw err;
+      return;
     }
     pending.reject(err);
-    if (err instanceof SpawnCancelledError) {
-      process.stderr.write(`[s1:${credHash}] caller disconnected before spawn; not starting child\n`);
-      // The victim, if any, keeps retiring on its own exit watch.
+    if (err instanceof SpawnCancelledError || err instanceof SpawnQueueTimeoutError) {
+      process.stderr.write(
+        "[s1:" + credHash + "] " +
+          (err instanceof SpawnQueueTimeoutError
+            ? "cold-start queue budget exhausted"
+            : "caller disconnected before spawn") +
+          "; not starting child\n",
+      );
       forgetChild(credHash, child);
-      throw err;
+      return;
     }
     if (!signalChild(child, "SIGKILL")) {
-      process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
+      process.stderr.write("[s1:" + credHash + "] failed to kill child after spawn error\n");
     }
     forgetChild(credHash, child);
-    throw err;
-  } finally {
+  };
+
+  const releasePermitIfHeld = () => {
     if (acquiredSpawnSlot && !spawnSlotHandedOff) {
+      acquiredSpawnSlot = false;
       releaseSpawnSlot();
     }
+  };
+
+  // Runs once the cold-start permit is held: evict the reserved victim (if
+  // any) and launch the child.
+  const proceed = async (): Promise<TenantChild> => {
+    acquiredSpawnSlot = true;
+    if (detached) {
+      if (liveCallers() <= 0) throw new SpawnCancelledError();
+    } else {
+      if (abandoned()) throw new SpawnCancelledError();
+      if (Date.now() >= budgetDeadline && child.inFlight - child.goneWaiters <= 1) {
+        throw new SpawnQueueTimeoutError(Date.now() - budgetStart);
+      }
+    }
+    if (victim) {
+      // The reserved victim may have become busy or been evicted meanwhile.
+      if (
+        children.get(victim.credHash) !== victim ||
+        !victim.booted ||
+        victim.inFlight > 0
+      ) {
+        pendingVictims.delete(victim);
+        victimEvicted = true;
+        if (occupiedSlots() < max) {
+          victim = null;
+        } else {
+          const alt = retiring.size > 0 ? null : findLruIdleChild();
+          if (!alt) {
+            throw new Error(
+              "Tenant capacity limit reached (" + max + " concurrent SentinelOne tenants); try again shortly",
+            );
+          }
+          victim = alt;
+          victimEvicted = false;
+          pendingVictims.add(alt);
+        }
+      }
+    }
+    if (victim) {
+      // The cold start is about to proceed: now evict the reserved victim.
+      // Never launch the replacement while it may still hold its memory.
+      victimEvicted = true;
+      pendingVictims.delete(victim);
+      process.stderr.write(
+        "[s1:" + victim.credHash + "] evicting LRU idle child to make room for " + credHash + "\n",
+      );
+      forgetChild(victim.credHash, victim);
+      watchRetiringExit(victim);
+      if (!(await terminateAndWait(victim))) {
+        process.stderr.write(
+          "[s1:" + victim.credHash + "] evicted child did not exit after SIGKILL; refusing replacement for " + credHash + "\n",
+        );
+        keepKillingUntilExit(victim);
+        throw new Error(
+          "Tenant capacity limit reached (" + max + " concurrent SentinelOne tenants): evicted child has not exited; try again shortly",
+        );
+      }
+      retiring.delete(victim);
+      if (detached ? liveCallers() <= 0 : abandoned()) throw new SpawnCancelledError();
+    }
+    waitUntilReady = await launchChild(child, token, baseUrl);
+    await waitUntilReady();
+    pending.resolve();
+    return child;
+  };
+
+  const continueDetached = () => {
+    void proceed()
+      .catch((err) => failStart(err))
+      .finally(() => releasePermitIfHeld());
+  };
+
+  try {
+    if (abandoned()) throw new SpawnCancelledError();
+    await acquireSpawnSlot(
+      abandoned,
+      callerSignal,
+      (recheck, waiter) => {
+        waiter.onDetachedPermit = () => continueDetached();
+        child.recheckQueued = () => {
+          recheck();
+          // If a detached start is dropped from the queue because every
+          // remaining caller left, nobody else will clean up its reservation.
+          if (detached && waiter.cancelled) {
+            detached = false;
+            releaseVictim();
+            forgetChild(credHash, child);
+            pending.reject(new SpawnCancelledError());
+          }
+        };
+        return () => {
+          child.recheckQueued = null;
+        };
+      },
+      budgetDeadline,
+    );
+    return await proceed();
+  } catch (err) {
+    if (
+      err instanceof SpawnQueueTimeoutError &&
+      !acquiredSpawnSlot &&
+      child.inFlight - child.goneWaiters > 1
+    ) {
+      // Other callers for this tenant are still waiting on the queued start.
+      // Leave it queued; it continues in the background when the permit comes.
+      detached = true;
+      child.inFlight = Math.max(0, child.inFlight - 1);
+      process.stderr.write(
+        "[s1:" + credHash + "] creating caller gave up on queue budget; continuing start for remaining callers\n",
+      );
+      throw err;
+    }
+    failStart(err);
+    throw err;
+  } finally {
+    if (!detached) releasePermitIfHeld();
   }
 }
 
@@ -902,6 +1138,18 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
     } catch (err) {
       reply.raw.off("close", onClientClose);
       req.log.error({ err }, "failed to spawn purple-mcp child");
+      if (err instanceof SpawnQueueTimeoutError) {
+        reply.code(503).header("retry-after", "5");
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32005,
+            message: err.message,
+            data: { retryable: true, retryAfterSeconds: 5 },
+          },
+        };
+      }
       reply.code(502);
       return {
         jsonrpc: "2.0",
