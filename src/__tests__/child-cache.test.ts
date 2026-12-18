@@ -66,7 +66,10 @@ function start(mode) {
     });
   }).listen(port, "127.0.0.1", () => mark("ready"));
 }
-if (process.env.SPAWN_GATE) {
+if (process.env.EXIT_BEFORE_READY_MS) {
+  // Exit during boot, before ever listening.
+  setTimeout(() => process.exit(3), Number(process.env.EXIT_BEFORE_READY_MS));
+} else if (process.env.SPAWN_GATE) {
   // Bound idle time if a test is interrupted before it releases the gate.
   const idleCap = setTimeout(() => process.exit(1), 30_000);
   const poll = setInterval(() => {
@@ -476,6 +479,7 @@ writeFileSync(startupLog, "");
 
         // The hung child is idle again, so another tenant can evict it.
         delete process.env.HANG_MODE;
+      delete process.env.EXIT_BEFORE_READY_MS;
         const other = await send("tok-after-" + mode, "https://after.sentinelone.net");
         expect(other.status).toBe(200);
         await other.text();
@@ -857,6 +861,144 @@ writeFileSync(startupLog, "");
       expect(await tenants()).toBe(2);
     }, 15_000);
   });
+  describe("review 6412122755 follow-ups", () => {
+    let base = "";
+    beforeAll(async () => {
+      if (!app.server.listening) await app.listen({ host: "127.0.0.1", port: 0 });
+      const addr = app.server.address();
+      base = "http://127.0.0.1:" + (addr && typeof addr === "object" ? addr.port : 0);
+    });
+
+    function send(token: string, baseUrl: string) {
+      return fetch(base + "/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "x-s1-api-token": token,
+          "x-s1-console-url": baseUrl,
+        },
+        body: JSON.stringify(INITIALIZE),
+      });
+    }
+
+    function gateFile(name: string): string {
+      return join(mkdtempSync(join(root, name)), "gate");
+    }
+
+    let childrenNow: () => Promise<number> = async () => -1;
+    beforeAll(async () => {
+      childrenNow = async () => {
+        const h = await app.inject({ method: "GET", url: "/health" });
+        return h.json().tenants as number;
+      };
+    });
+
+    it("keeps a newer start's queue entry when an older start for the same tenant fails", async () => {
+      process.env.MAX_CHILDREN = "4";
+      process.env.MAX_CONCURRENT_SPAWNS = "2";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      const gate = gateFile("owned-");
+      process.env.SPAWN_GATE = gate;
+
+      // B and S1 (tenant T) each hold one of the two permits behind the gate.
+      const b = send("tok-own-b", "https://own-b.sentinelone.net");
+      expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
+      // T's first child exits during boot. Its exit drops the child entry,
+      // but S1 only notices on its next readiness poll (up to 250 ms later).
+      delete process.env.SPAWN_GATE;
+      process.env.EXIT_BEFORE_READY_MS = "100";
+      const t1 = send("tok-own", "https://own.sentinelone.net");
+      expect(await waitFor(() => pids().length === 2, 3_000)).toBe(true);
+      const tPid = pids()[1]!;
+      const exitBy = Date.now() + 3_000;
+      while (!marks().some((m) => m.pid === tPid && m.event === "exit") && Date.now() < exitBy) {
+        await new Promise((r) => setImmediate(r));
+      }
+      delete process.env.EXIT_BEFORE_READY_MS;
+      process.env.SPAWN_GATE = gate;
+      // The exit mark is written by the child itself; wait until the wrapper
+      // has processed the exit and dropped T's cache entry.
+      const goneBy = Date.now() + 3_000;
+      while ((await childrenNow()) !== 1 && Date.now() < goneBy) {
+        await new Promise((r) => setImmediate(r));
+      }
+      expect(await childrenNow()).toBe(1);
+
+      // The retry queues S2, a newer start for T. Both permits are busy, so it waits.
+      const t2 = send("tok-own", "https://own.sentinelone.net").catch(() => null);
+      expect(await waitFor(() => queuedColdStartCount() === 1, 3_000)).toBe(true);
+      // While S1 still holds its permit, S2 stays queued. A third caller for T
+      // must join S2 through its queue entry, not queue a separate start.
+      const t3 = send("tok-own", "https://own.sentinelone.net").catch(() => null);
+      await new Promise((r) => setTimeout(r, 50));
+      const queuedAfterT3 = queuedColdStartCount();
+      expect((await t1).status).toBe(502);
+
+      delete process.env.SPAWN_GATE;
+      writeFileSync(gate, "serve");
+      expect((await b).status).toBe(200);
+      const [r2, r3] = await Promise.all([t2, t3]);
+      expect(queuedAfterT3).toBe(1);
+      expect(r2?.status).toBe(200);
+      expect(r3?.status).toBe(200);
+      await Promise.all([r2?.text(), r3?.text()]);
+      // B, T's failed child, and exactly one child for the retry.
+      expect(pids()).toHaveLength(3);
+    }, 15_000);
+
+    it("rejects a caller whose budget ran out before its timer fired, without evicting a warm child", async () => {
+      process.env.MAX_CHILDREN = "1";
+      process.env.MAX_CONCURRENT_SPAWNS = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      process.env.SPAWN_QUEUE_TIMEOUT_MS = "2000";
+      process.env.SPAWN_READY_TIMEOUT_MS = "60000";
+      const realNow = Date.now;
+      let offset = 0;
+      Date.now = () => realNow() + offset;
+      try {
+        // A is warm and idle, and holds the only slot.
+        expect((await post("tok-exp-a", "https://exp-a.sentinelone.net")).statusCode).toBe(200);
+        expect(pids()).toHaveLength(1);
+
+        // P holds the only permit while booting behind the gate.
+        process.env.MAX_CHILDREN = "2";
+        const gate = gateFile("expired-");
+        process.env.SPAWN_GATE = gate;
+        const p = send("tok-exp-p", "https://exp-p.sentinelone.net");
+        expect(await waitFor(() => pids().length === 2, 3_000)).toBe(true);
+        process.env.MAX_CHILDREN = "1";
+
+        // B queues behind P; then the clock jumps past B's deadline while B's
+        // timer callback has not run.
+        const b = send("tok-exp-b", "https://exp-b.sentinelone.net");
+        expect(await waitFor(() => queuedColdStartCount() === 1, 3_000)).toBe(true);
+        offset = 5_000;
+
+        // P finishes and releases the permit, so B is admitted before its timer.
+        delete process.env.SPAWN_GATE;
+        writeFileSync(gate, "serve");
+        expect((await p).status).toBe(200);
+        const rb = await b;
+        expect(rb.status).toBe(503);
+        expect(rb.headers.get("retry-after")).toBe("5");
+        const body = (await rb.json()) as { error: { code: number; data: { retryable: boolean } } };
+        expect(body.error.code).toBe(-32005);
+        expect(body.error.data.retryable).toBe(true);
+
+        // B neither spawned nor evicted A.
+        offset = 0;
+        expect(pids()).toHaveLength(2);
+        expect((await post("tok-exp-a", "https://exp-a.sentinelone.net")).statusCode).toBe(200);
+        expect(pids()).toHaveLength(2);
+      } finally {
+        Date.now = realNow;
+      }
+    }, 15_000);
+  });
+
   it("computes cgroup-aware default MAX_CHILDREN", async () => {
     const { computeDefaultMaxChildren } = await import("../app.js");
     const MiB = 1024 * 1024;

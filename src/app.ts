@@ -479,6 +479,20 @@ class SpawnQueueTimeoutError extends Error {
   }
 }
 
+/**
+ * Reject callers whose deadline has passed even if their timer callback has
+ * not run yet, so an expired caller never shares a launch or eviction.
+ */
+function expireOverdueCallers(start: ColdStart): void {
+  if (start.launched) return;
+  const now = Date.now();
+  for (const caller of start.callers) {
+    if (caller.done || caller.deadline > now) continue;
+    finishCaller(caller);
+    caller.reject(new SpawnQueueTimeoutError(spawnQueueTimeoutMs()));
+  }
+}
+
 function liveCallers(start: ColdStart): StartCaller[] {
   return [...start.callers].filter((c) => !c.done && !c.gone());
 }
@@ -491,7 +505,7 @@ function finishCaller(caller: StartCaller): void {
 
 function resolveStart(start: ColdStart, child: TenantChild): void {
   start.settled = true;
-  queuedStarts.delete(start.credHash);
+  if (queuedStarts.get(start.credHash) === start) queuedStarts.delete(start.credHash);
   for (const caller of start.callers) {
     if (caller.done) continue;
     finishCaller(caller);
@@ -502,7 +516,7 @@ function resolveStart(start: ColdStart, child: TenantChild): void {
 
 function rejectStart(start: ColdStart, err: unknown): void {
   start.settled = true;
-  queuedStarts.delete(start.credHash);
+  if (queuedStarts.get(start.credHash) === start) queuedStarts.delete(start.credHash);
   for (const caller of start.callers) {
     if (caller.done) continue;
     finishCaller(caller);
@@ -586,6 +600,43 @@ async function waitForRetiringOrDeadline(start: ColdStart, maxMs: number): Promi
 }
 
 /**
+ * Hand this start's waiting callers a child that another start cached for the
+ * same tenant. Deadlines are checked before the handoff; each caller then gets
+ * the child only once it is ready, with inFlight already counted so the child
+ * stays protected from eviction until the caller's handler releases it.
+ */
+async function adoptExisting(
+  start: ColdStart,
+  existing: TenantChild,
+  releasePermit: boolean,
+): Promise<boolean> {
+  expireOverdueCallers(start);
+  if (liveCallers(start).length === 0) {
+    rejectStart(start, new SpawnCancelledError());
+    return releasePermit;
+  }
+  if (queuedStarts.get(start.credHash) === start) queuedStarts.delete(start.credHash);
+  start.launched = true;
+  const callers = liveCallers(start);
+  start.settled = true;
+  try {
+    await existing.ready;
+  } catch (err) {
+    for (const c of callers) {
+      finishCaller(c);
+      c.reject(err);
+    }
+    return releasePermit;
+  }
+  for (const c of callers) {
+    finishCaller(c);
+    existing.inFlight++;
+    c.resolve(existing);
+  }
+  return releasePermit;
+}
+
+/**
  * Hold the permit through admission, eviction and startup. Returns once the
  * child is ready or the start has failed; a child kept after its first ready
  * timeout keeps the permit until the follow-up wait ends.
@@ -596,21 +647,22 @@ async function runColdStart(start: ColdStart): Promise<boolean> {
   let releasePermit = true;
   let starting: TenantChild | null = null;
   try {
+    // Admission: a caller whose budget ran out before its timer fired is not live.
+    expireOverdueCallers(start);
+    if (liveCallers(start).length === 0) {
+      rejectStart(start, new SpawnCancelledError());
+      return releasePermit;
+    }
     // Another child for this tenant may have appeared meanwhile.
     const existing = children.get(credHash);
     if (existing) {
-      queuedStarts.delete(credHash);
-      start.launched = true;
-      existing.inFlight += liveCallers(start).length;
-      const callers = liveCallers(start);
-      start.settled = true;
-      for (const c of callers) {
-        finishCaller(c);
-        c.resolve(existing);
+      // Handoff: check deadlines before the start counts as launched.
+      expireOverdueCallers(start);
+      if (liveCallers(start).length === 0) {
+        rejectStart(start, new SpawnCancelledError());
+        return releasePermit;
       }
-      await existing.ready.catch(() => {});
-      for (const c of callers) existing.inFlight = Math.max(0, existing.inFlight - 1);
-      return releasePermit;
+      return adoptExisting(start, existing, releasePermit);
     }
 
     // Wait for retiring children to exit, bounded by RETIRING_WAIT_MS and by
@@ -625,10 +677,14 @@ async function runColdStart(start: ColdStart): Promise<boolean> {
     ) {
       await waitForRetiringOrDeadline(start, retireDeadline - Date.now());
     }
+    expireOverdueCallers(start);
     if (liveCallers(start).length === 0) {
       rejectStart(start, new SpawnCancelledError());
       return releasePermit;
     }
+    // With parallel permits another start for this tenant may have cached a
+    // child while this one waited. Never overwrite it.
+    if (children.has(credHash)) return adoptExisting(start, children.get(credHash)!, releasePermit);
     if (
       retiring.size > 0 &&
       occupiedSlots() >= max &&
@@ -638,6 +694,12 @@ async function runColdStart(start: ColdStart): Promise<boolean> {
       return releasePermit;
     }
 
+    // Do not evict a warm child for callers whose budget has already run out.
+    expireOverdueCallers(start);
+    if (liveCallers(start).length === 0) {
+      rejectStart(start, new SpawnCancelledError());
+      return releasePermit;
+    }
     let victim: TenantChild | null = null;
     if (occupiedSlots() >= max) {
       // Retiring children still hold slots: don't evict a warm child on top.
@@ -659,7 +721,9 @@ async function runColdStart(start: ColdStart): Promise<boolean> {
       lastUsed: Date.now(),
       credHash,
     };
-    // Reserve the slot synchronously.
+    // Reserve the slot synchronously, without overwriting a child that another
+    // start for this tenant cached in the meantime.
+    if (children.has(credHash)) return adoptExisting(start, children.get(credHash)!, releasePermit);
     children.set(credHash, starting);
     start.child = starting;
 
@@ -681,6 +745,7 @@ async function runColdStart(start: ColdStart): Promise<boolean> {
       retiring.delete(victim);
     }
 
+    expireOverdueCallers(start);
     if (liveCallers(start).length === 0) {
       forgetChild(credHash, starting);
       rejectStart(start, new SpawnCancelledError());

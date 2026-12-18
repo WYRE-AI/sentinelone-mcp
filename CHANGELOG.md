@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Cold starts now take a slot and evict an idle child only once they hold a cold-start permit, so a queued caller that disconnects or runs out of budget never costs another tenant its warm child. Queued starts no longer hold a tenant slot.
 - After the bounded wait for evicted children to exit, a new tenant is rejected instead of evicting another warm idle child while earlier evictions are still exiting.
 - `SPAWN_QUEUE_TIMEOUT_MS` values above `60000` are clamped to `60000`, below the 90 s SentinelOne gateway deadline and within Node's timer range.
+- A finished or failed cold start only removes its own cold-start queue entry, so later callers for the same tenant still join a newer retry and wait until its child is ready. Callers whose queue budget has run out are rejected with the retryable `503` at admission and before any handoff or eviction, even if their timer has not fired yet. A start never replaces a child that another start for the same tenant already cached.
 
 ### Security
 
