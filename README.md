@@ -44,7 +44,7 @@ The wrapper admits one tenant at a time. It reserves a slot, waits for any evict
 
 The two queue limits bound the number of callers waiting for launch to `(MAX_PENDING_COLD_STARTS + 1) × MAX_QUEUED_CALLERS_PER_TENANT`, including the tenant in admission. Finished callers release their places immediately.
 
-On Linux, before marking a child ready and before forwarding each request, the wrapper checks that the loopback listener belongs to the child PID or a descendant. It matches the socket inode in `/proc/net/tcp` or `/proc/net/tcp6` against process file descriptors. Any verification failure blocks forwarding and returns `502`. The wrapper discards the child if verification fails during readiness or ownership no longer matches. If a procfs read fails for a warm child, the wrapper reports the error code and keeps the child for a later request. Without Linux procfs, the wrapper logs one warning to stderr and relies on HTTP readiness alone.
+On Linux, before marking a child ready and before forwarding each request, the wrapper checks that the loopback listener belongs to the child PID or a descendant. It matches the socket inode in `/proc/net/tcp` or `/proc/net/tcp6` against process file descriptors. Any verification failure blocks forwarding and returns `502`. The wrapper discards the child if verification fails during readiness or ownership no longer matches. If a procfs read fails, the wrapper logs the error code and path server-side and returns a generic listener check message to the client. It keeps a warm child for a later request. Without Linux procfs, the wrapper logs one warning to stderr and relies on HTTP readiness alone.
 
 **Accepted tradeoffs**
 

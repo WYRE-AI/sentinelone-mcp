@@ -233,15 +233,38 @@ writeFileSync(startupLog, "");
     expect(health.json().tenants).toBe(1);
   });
 
+  it.runIf(process.platform === "linux")("redacts procfs errors during readiness", async () => {
+    vi.mocked(readdir).mockImplementationOnce(async (path) => {
+      throw Object.assign(new Error(`EACCES: permission denied, scandir '${path}'`), { code: "EACCES" });
+    });
+    const response = await post("cold", "https://procfs.sentinelone.net");
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toEqual({
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32002,
+        message: "Failed to start SentinelOne MCP server: purple-mcp listener check unavailable",
+      },
+    });
+  });
+
   it.runIf(process.platform === "linux")("keeps a warm child when procfs is unreadable", async () => {
     const request = () => post("warm", "https://procfs.sentinelone.net");
     expect((await request()).statusCode).toBe(200);
     const [pid] = pids();
-    vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error("access denied"), { code: "EACCES" }));
+    const denied = new Error(`EACCES: permission denied, scandir '/proc/${pid}/fd'`);
+    vi.mocked(readdir).mockRejectedValueOnce(Object.assign(denied, { code: "EACCES" }));
     const response = await request();
     expect(readdir).toHaveBeenLastCalledWith(`/proc/${pid}/fd`);
     expect(response.statusCode).toBe(502);
-    expect(response.json().error).toMatchObject({ code: -32002, message: expect.stringContaining("EACCES") });
+    expect(response.json().error).toEqual({
+      code: -32002,
+      message: "Failed to start SentinelOne MCP server: purple-mcp listener check unavailable",
+    });
+    expect(response.body).not.toContain("/proc");
+    expect(response.body).not.toContain(String(pid));
+    expect(response.body).not.toContain("EACCES");
     expect((await request()).statusCode).toBe(200);
     expect(pids()).toEqual([pid]);
     expect(alive(pid!)).toBe(true);
@@ -254,7 +277,10 @@ writeFileSync(startupLog, "");
     vi.mocked(readdir).mockResolvedValueOnce([]);
     const response = await request();
     expect(response.statusCode).toBe(502);
-    expect(response.json().error).toMatchObject({ code: -32002, message: expect.stringContaining("ownership") });
+    expect(response.json().error).toEqual({
+      code: -32002,
+      message: "Failed to start SentinelOne MCP server: Cannot verify purple-mcp listener ownership",
+    });
     expect(await waitFor(() => !alive(pid!), 1_000)).toBe(true);
   });
 
@@ -282,7 +308,10 @@ writeFileSync(startupLog, "");
     try {
       const response = await post("foreign", "https://foreign.sentinelone.net");
       expect(response.statusCode).toBe(502);
-      expect(response.json().error).toMatchObject({ code: -32002, message: expect.stringContaining("ownership") });
+      expect(response.json().error).toEqual({
+        code: -32002,
+        message: "Failed to start SentinelOne MCP server: Cannot verify purple-mcp listener ownership",
+      });
       expect(bodies.map((body) => JSON.parse(body).method)).toEqual(["ping"]);
     } finally {
       probe.mockRestore();
