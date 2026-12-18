@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Serialize admission through reservation, eviction, port allocation and spawn. A start evicts only for its own reservation. Waiting starts wake when a busy child becomes idle.
+- Allocate the loopback port after the eviction victim exits. On Linux, verify the listener belongs to the child or a descendant before readiness and each forwarded request. Failed checks discard the child and return `502`. Without Linux procfs, log once to stderr and retain HTTP-only readiness.
 - Enforce each caller's monotonic queue budget through port allocation until process launch. Expired callers get retryable `503` even when admission fails.
 - Release finished caller records immediately. When the last caller leaves before eviction, cancel the start and release its permit.
 - Wake waiting starts when a cached or retiring child exits. Failed children still count toward capacity until exit, and the wrapper retries SIGKILL while they remain alive.
@@ -22,15 +24,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `MAX_PENDING_COLD_STARTS` (default `MAX_CHILDREN + 8`) bounds queued tenants. Excess tenants get retryable `503` while callers can still join queued starts.
-
-- `MAX_CONCURRENT_SPAWNS` (default `1`) limits parallel `purple-mcp` cold starts. The slot is held until a child is ready, exits, or is killed, including a child kept after its first ready timeout.
+- `MAX_PENDING_COLD_STARTS` (default `MAX_CHILDREN + 8`) bounds distinct queued tenants. Together with `MAX_QUEUED_CALLERS_PER_TENANT` (default `8`, maximum `64` live callers per queued or admitting tenant), it bounds retained pre-launch waiters. Exceeding either limit returns retryable `503` with `Retry-After: 5` and JSON-RPC `-32005`.
+- `MAX_CONCURRENT_SPAWNS` (default `1`) limits parallel startup after spawn. A retained child keeps its startup slot through the follow-up readiness wait.
 - `UPSTREAM_TIMEOUT_MS` (default `120000`) bounds each proxied request to a child. A timeout before response headers returns `504` (JSON-RPC `-32004`). The upstream fetch is aborted and the child released when the caller disconnects.
 - Idle-sweep eviction now escalates from SIGTERM to SIGKILL like capacity eviction, and keeps retrying SIGKILL on an evicted child that has not exited, so its slot is not held forever.
 - A caller that disconnects or runs out of budget before the wrapper signals a victim never causes a warm child to be evicted. Once signalled, eviction is irreversible. Even if all callers leave, the wrapper continues launching the replacement after the victim exits and caches it for retries.
 - A queued cold start shared by several callers for the same tenant is also dropped as soon as its last remaining caller disconnects, freeing its slot and its place in the queue.
-- `SPAWN_QUEUE_TIMEOUT_MS` (default `20000`) bounds each caller's wait through queueing, port allocation and victim exit until launch. When the budget runs out, the caller gets `503` with `Retry-After: 5` (JSON-RPC `-32005`, retryable).
-- Queued starts hold no tenant slot. A start must acquire a permit, allocate its port and reserve its slot before signalling a warm child.
+- `SPAWN_QUEUE_TIMEOUT_MS` (default `20000`) bounds each caller's wait through queueing, victim exit and port allocation until launch. When the budget runs out, the caller gets `503` with `Retry-After: 5` (JSON-RPC `-32005`, retryable).
+- Queued starts hold no tenant slot. A start reserves its slot during admission before signalling a warm child.
 - After the bounded wait for evicted children to exit, a new tenant is rejected instead of evicting another warm idle child while earlier evictions are still exiting.
 - `SPAWN_QUEUE_TIMEOUT_MS` values above `60000` are clamped to `60000`, below the 90 s SentinelOne gateway deadline and within Node's timer range.
 - A finished or failed cold start only removes its own cold-start queue entry, so later callers for the same tenant still join a newer retry and wait until its child is ready. Callers whose queue budget has run out are rejected with the retryable `503` at admission and before any handoff or eviction, even if their timer has not fired yet. A start never replaces a child that another start for the same tenant already cached.

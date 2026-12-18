@@ -3,7 +3,7 @@ import { ChildProcess } from "node:child_process";
 import { Server } from "node:net";
 import { hashCreds } from "../tenant-key.js";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -37,13 +37,12 @@ const mark = (event) => {
   if (process.env.STARTUP_LOG) appendFileSync(process.env.STARTUP_LOG, process.pid + " " + event + " " + Date.now() + "\\n");
 };
 mark("start");
-if (process.env.IGNORE_SIGTERM === "1") {
-  // Simulate a child that does not exit on SIGTERM.
-  process.on("SIGTERM", () => {});
-} else if (process.env.EXIT_DELAY_MS) {
-  // Stay alive for a while after SIGTERM so tests can observe the exit gap.
-  process.on("SIGTERM", () => setTimeout(() => process.exit(0), Number(process.env.EXIT_DELAY_MS)));
-}
+process.on("SIGTERM", () => {
+  mark("sigterm");
+  if (process.env.IGNORE_SIGTERM === "1") return;
+  if (process.env.EXIT_DELAY_MS) setTimeout(() => process.exit(0), Number(process.env.EXIT_DELAY_MS));
+  else process.exit(0);
+});
 process.on("exit", () => mark("exit"));
 const delay = Number(process.env.SPAWN_DELAY_MS || 0);
 function start(mode) {
@@ -144,6 +143,7 @@ describe("tenant child cache", () => {
     delete process.env.EXIT_DELAY_MS;
     delete process.env.EXIT_BEFORE_READY_MS;
     delete process.env.MAX_PENDING_COLD_STARTS;
+    delete process.env.MAX_QUEUED_CALLERS_PER_TENANT;
     delete process.env.IGNORE_SIGTERM;
     delete process.env.UPSTREAM_TIMEOUT_MS;
     delete process.env.MAX_CONCURRENT_SPAWNS;
@@ -180,6 +180,36 @@ writeFileSync(startupLog, "");
     });
   }
 
+  it.each([
+    ["invalid", 8],
+    ["0", 8],
+    ["1.5", 8],
+    ["100", 64],
+  ] as const)("limits live callers during admission with a setting of %s", async (setting, limit) => {
+    process.env.MAX_QUEUED_CALLERS_PER_TENANT = setting;
+    // Pause allocation so every joiner observes the same admitting start.
+    let allocation: Server | undefined;
+    const listen = vi.spyOn(Server.prototype, "listen").mockImplementationOnce(function (this: Server) {
+      allocation = this;
+      return this;
+    });
+    const join = () => post("shared", "https://admitting.sentinelone.net");
+    const waiting = Array.from({ length: limit }, join);
+    try {
+      expect(await waitFor(() => coldStartCallerRecordCount() === limit, 1_000)).toBe(true);
+      const excess = await join();
+      expect(excess.statusCode).toBe(503);
+      expect(excess.headers["retry-after"]).toBe("5");
+      expect(excess.json().error).toMatchObject({ code: -32005, data: { retryable: true } });
+      expect(coldStartCallerRecordCount()).toBe(limit);
+    } finally {
+      listen.mockRestore();
+      allocation?.emit("error", new Error("test allocation stopped"));
+      await Promise.all(waiting);
+    }
+    expect(coldStartCallerRecordCount()).toBe(0);
+  });
+
   it("shares one in-flight spawn and waits until that child is listening", async () => {
     const [a, b] = await Promise.all([
       post("tok-shared", "https://shared.sentinelone.net"),
@@ -195,6 +225,39 @@ writeFileSync(startupLog, "");
 
     const health = await app.inject({ method: "GET", url: "/health" });
     expect(health.json().tenants).toBe(1);
+  });
+
+  it.runIf(process.platform === "linux")("rejects readiness from a foreign loopback listener", async () => {
+    process.env.SPAWN_GATE = join(root, "never-open");
+    const bodies: string[] = [];
+    const foreign = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        bodies.push(body);
+        res.end("{}");
+      });
+    });
+    // Bind the allocated port in the test process before the first probe.
+    const realFetch = globalThis.fetch;
+    const probe = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (input, init) => {
+      const port = Number(new URL(String(input)).port);
+      await new Promise<void>((resolve, reject) => {
+        foreign.once("error", reject);
+        foreign.listen(port, "127.0.0.1", resolve);
+      });
+      return realFetch(input, init);
+    });
+    try {
+      const response = await post("foreign", "https://foreign.sentinelone.net");
+      expect(response.statusCode).toBe(502);
+      expect(response.json().error).toMatchObject({ code: -32002, message: expect.stringContaining("ownership") });
+      expect(bodies.map((body) => JSON.parse(body).method)).toEqual(["ping"]);
+    } finally {
+      probe.mockRestore();
+      foreign.closeAllConnections();
+      foreign.close();
+    }
   });
 
   it("reuses a still-starting child after the first ready timeout", async () => {
@@ -781,6 +844,91 @@ writeFileSync(startupLog, "");
       });
     }
 
+    it("keeps A warm when D expires while C reserves the only free slot", async () => {
+      process.env.MAX_CONCURRENT_SPAWNS = "2";
+      process.env.MAX_CHILDREN = "2";
+      const url = "https://serial.sentinelone.net";
+      expect((await post("a", url)).statusCode).toBe(200);
+      const [pid] = pids();
+      // Hold C just before spawn. D must wait without reserving or evicting.
+      const close = Server.prototype.close;
+      let resume: (() => void) | undefined;
+      const closing = vi.spyOn(Server.prototype, "close").mockImplementationOnce(function (this: Server, cb) {
+        return close.call(this, () => { resume = () => cb?.(); });
+      });
+      const c = send("c", url);
+      try {
+        expect(await waitFor(() => !!resume, 1_000)).toBe(true);
+        process.env.SPAWN_QUEUE_TIMEOUT_MS = "300";
+        const d = send("d", url);
+        expect(await waitFor(() => queuedColdStartCount() === 1, 1_000)).toBe(true);
+        await expectRetryable(await d);
+        expect(pids()).toEqual([pid]);
+        expect(markTime(pid!, "sigterm")).toBeUndefined();
+      } finally {
+        closing.mockRestore();
+        resume?.();
+      }
+      expect((await c).status).toBe(200);
+      expect((await post("a", url)).statusCode).toBe(200);
+      expect(alive(pid!)).toBe(true);
+      expect(pids()).toHaveLength(2);
+    });
+
+    it("boots two spawned children in parallel and queues the third", async () => {
+      process.env.MAX_CHILDREN = "3";
+      process.env.MAX_CONCURRENT_SPAWNS = "2";
+      const gate = gateFile("parallel-");
+      process.env.SPAWN_GATE = gate;
+      const requests = ["a", "b", "c"].map((token) => send(token, "https://parallel.sentinelone.net"));
+      try {
+        expect(await waitFor(() => pids().length === 2 && queuedColdStartCount() === 1, 2_000)).toBe(true);
+      } finally {
+        writeFileSync(gate, "serve");
+      }
+      for (const response of await Promise.all(requests)) expect(response.status).toBe(200);
+      expect(pids()).toHaveLength(3);
+    });
+
+    it("wakes admission when the last busy request releases its child", async () => {
+      process.env.HANG_MODE = "stream";
+      const url = "https://busy.sentinelone.net";
+      const ac = new AbortController();
+      const a = await send("a", url, ac.signal);
+      expect(a.status).toBe(200);
+      delete process.env.HANG_MODE;
+      process.env.SPAWN_QUEUE_TIMEOUT_MS = "1500";
+      const b = send("b", url);
+      try {
+        expect(await waitFor(() => coldStartCallerRecordCount() === 1, 1_000)).toBe(true);
+        expect(pids()).toHaveLength(1);
+      } finally {
+        ac.abort();
+      }
+      expect((await b).status).toBe(200);
+      expect(pids()).toHaveLength(2);
+    });
+
+    it("rejects excess live joiners without disturbing queued callers", async () => {
+      process.env.MAX_QUEUED_CALLERS_PER_TENANT = "2";
+      const gate = gateFile("joiners-");
+      process.env.SPAWN_GATE = gate;
+      const url = "https://joiners.sentinelone.net";
+      const a = send("a", url);
+      const waiting: Promise<Response>[] = [];
+      try {
+        expect(await waitFor(() => pids().length === 1, 2_000)).toBe(true);
+        waiting.push(send("b", url), send("b", url));
+        expect(await waitFor(() => queuedColdStartCallerCount() === 2, 1_000)).toBe(true);
+        await expectRetryable(await send("b", url));
+        expect(coldStartCallerRecordCount()).toBe(2);
+      } finally {
+        writeFileSync(gate, "serve");
+      }
+      for (const response of await Promise.all([a, ...waiting])) expect(response.status).toBe(200);
+      expect(pids()).toHaveLength(2);
+    });
+
     it("caps distinct pending starts but lets callers join a queued tenant", async () => {
       process.env.MAX_CHILDREN = "2";
       process.env.MAX_PENDING_COLD_STARTS = "1";
@@ -803,7 +951,7 @@ writeFileSync(startupLog, "");
       }
     });
 
-    it("preserves the warm victim when the deadline passes during port allocation", async () => {
+    it("expires the caller during post-eviction port allocation but caches the replacement", async () => {
       expect((await post("warm", "https://port.sentinelone.net")).statusCode).toBe(200);
       const [pid] = pids();
       const now = performance.now.bind(performance);
@@ -816,9 +964,10 @@ writeFileSync(startupLog, "");
       try {
         await expectRetryable(await send("port", "https://port.sentinelone.net"));
         expect(portClose).toHaveBeenCalled();
+        expect(alive(pid!)).toBe(false);
+        expect((await post("port", "https://port.sentinelone.net")).statusCode).toBe(200);
+        expect(pids()).toHaveLength(2);
         expect(await tenants()).toBe(1);
-        expect(alive(pid!)).toBe(true);
-        expect(pids()).toHaveLength(1);
       } finally {
         portClose.mockRestore();
         clock.mockRestore();
@@ -906,8 +1055,7 @@ writeFileSync(startupLog, "");
       const [pid] = pids();
       const ac = new AbortController();
       const b = send("b", url, ac.signal).catch(() => null);
-      // The placeholder and retiring victim are both charged during the exit gap.
-      expect(await waitFor(async () => (await tenants()) === 2, 1_000)).toBe(true);
+      expect(await waitFor(() => markTime(pid!, "sigterm") !== undefined, 1_000)).toBe(true);
       ac.abort();
       await b;
       expect(await waitFor(() => coldStartCallerRecordCount() === 0, 400)).toBe(true);
@@ -1063,7 +1211,7 @@ writeFileSync(startupLog, "");
       const a = send("tok-r-a", "https://r-a.sentinelone.net").catch(() => null);
       expect(await waitFor(() => pids().length === 2, 3_000)).toBe(true);
 
-      // C arrives at capacity, reserves W, and queues behind A; then leaves.
+      // C queues behind A at capacity, then leaves before admission.
       const ac = new AbortController();
       const c = send("tok-r-c", "https://r-c.sentinelone.net", ac.signal).catch(() => null);
       expect(await waitFor(() => queuedColdStartCount() === 1, 3_000)).toBe(true);
