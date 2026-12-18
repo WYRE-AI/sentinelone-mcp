@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `MAX_CONCURRENT_SPAWNS` (default `1`) limits parallel `purple-mcp` cold starts. The slot is held until a child is ready, exits, or is killed, including a child kept after its first ready timeout.
 - `UPSTREAM_TIMEOUT_MS` (default `120000`) bounds each proxied request to a child. A timeout before response headers returns `504` (JSON-RPC `-32004`). The upstream fetch is aborted and the child released when the caller disconnects.
+- Idle-sweep eviction now escalates from SIGTERM to SIGKILL like capacity eviction, and keeps retrying SIGKILL on an evicted child that has not exited, so its slot is not held forever.
+- A caller that disconnects while waiting in the cold-start queue, or while waiting for an evicted child to exit, is dropped without spawning or evicting a child for it, and the cold-start permit goes to the next waiter.
 
 ### Security
 

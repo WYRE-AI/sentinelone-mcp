@@ -184,22 +184,57 @@ let shuttingDown = false;
 
 // FIFO semaphore bounding concurrent purple-mcp cold starts.
 let activeSpawns = 0;
-const spawnWaiters: Array<() => void> = [];
+interface SpawnWaiter {
+  resolve: () => void;
+  reject: (err: unknown) => void;
+  /** Set once the waiter gave up (caller disconnected) before being served. */
+  cancelled: boolean;
+}
+const spawnWaiters: SpawnWaiter[] = [];
 
-async function acquireSpawnSlot(): Promise<void> {
+class SpawnCancelledError extends Error {
+  constructor() {
+    super("client disconnected before its purple-mcp child was started");
+  }
+}
+
+/**
+ * Take a cold-start permit, waiting in FIFO order if all are busy. If
+ * `cancelled` fires while queued, the waiter leaves the queue (rejecting with
+ * SpawnCancelledError) so it never starts a child for a departed caller.
+ */
+async function acquireSpawnSlot(cancelled?: () => boolean, signal?: AbortSignal): Promise<void> {
+  if (cancelled?.()) throw new SpawnCancelledError();
   if (activeSpawns < maxConcurrentSpawns()) {
     activeSpawns++;
     return;
   }
-  await new Promise<void>((resolve) => {
-    spawnWaiters.push(resolve);
+  await new Promise<void>((resolve, reject) => {
+    const waiter: SpawnWaiter = { resolve, reject, cancelled: false };
+    spawnWaiters.push(waiter);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        if (waiter.cancelled) return;
+        // Keep waiting if another caller still needs this child.
+        if (cancelled && !cancelled()) return;
+        const i = spawnWaiters.indexOf(waiter);
+        // Not queued any more: the permit was already handed to this waiter.
+        if (i < 0) return;
+        spawnWaiters.splice(i, 1);
+        waiter.cancelled = true;
+        reject(new SpawnCancelledError());
+      },
+      { once: true },
+    );
   });
 }
 
 function releaseSpawnSlot(): void {
+  // Hand the permit to the next waiter still in the queue.
   const next = spawnWaiters.shift();
   if (next) {
-    next();
+    next.resolve();
   } else {
     activeSpawns = Math.max(0, activeSpawns - 1);
   }
@@ -344,6 +379,37 @@ function watchRetiringExit(child: TenantChild): void {
   if (proc.exitCode !== null || proc.signalCode !== null) retiring.delete(child);
 }
 
+/**
+ * Finish retiring an evicted child the way capacity eviction does: SIGTERM,
+ * grace, SIGKILL, wait. A child that still has not exited keeps its slot
+ * charged and is sent SIGKILL again periodically until its exit is observed,
+ * so a sweep-evicted child that ignores SIGTERM cannot hold a slot forever.
+ */
+const RETIRING_REKILL_MS = 5_000;
+function retireChild(child: TenantChild): void {
+  watchRetiringExit(child);
+  if (!retiring.has(child)) return;
+  void terminateAndWait(child).then((exited) => {
+    if (exited || !retiring.has(child)) return;
+    process.stderr.write(
+      `[s1:${child.credHash}] evicted child still alive after SIGKILL; retrying SIGKILL every ${RETIRING_REKILL_MS}ms\n`,
+    );
+    keepKillingUntilExit(child);
+  });
+}
+
+/** Re-send SIGKILL every RETIRING_REKILL_MS until the retiring child exits. */
+function keepKillingUntilExit(child: TenantChild): void {
+  const timer = setInterval(() => {
+    if (!retiring.has(child)) {
+      clearInterval(timer);
+      return;
+    }
+    signalChild(child, "SIGKILL");
+  }, RETIRING_REKILL_MS);
+  timer.unref();
+}
+
 /** Bounded wait for evicted children whose exit is not yet observed. */
 const RETIRING_WAIT_MS = 3_000;
 
@@ -394,7 +460,12 @@ function deferredReady(): {
  * Look up or spawn a tenant child and increment `child.inFlight` for the
  * caller. Callers MUST decrement `child.inFlight` once their request finishes.
  */
-async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantChild> {
+async function getOrSpawnChild(
+  token: string,
+  baseUrl: string,
+  callerGone?: () => boolean,
+  callerSignal?: AbortSignal,
+): Promise<TenantChild> {
   const credHash = hashCreds(token, baseUrl);
   let existing = children.get(credHash);
   if (!existing && retiring.size > 0 && occupiedSlots() >= maxChildren()) {
@@ -411,6 +482,9 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
     }
     existing = children.get(credHash);
   }
+  // The caller left while waiting for evicted children to exit: don't evict
+  // or spawn anything for it.
+  if (!existing && callerGone?.()) throw new SpawnCancelledError();
   if (existing) {
     existing.lastUsed = Date.now();
     existing.inFlight++;
@@ -477,14 +551,21 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
         process.stderr.write(
           `[s1:${victim.credHash}] evicted child did not exit after SIGKILL; refusing replacement for ${credHash}\n`,
         );
+        keepKillingUntilExit(victim);
         throw new Error(
           `Tenant capacity limit reached (${max} concurrent SentinelOne tenants): evicted child has not exited; try again shortly`,
         );
       }
       retiring.delete(victim);
     }
-    await acquireSpawnSlot();
+    // Drop a caller that left while queued (or while the victim exited)
+    // before starting a child nobody will use. Another caller for the same
+    // tenant that joined meanwhile still needs the child.
+    const abandoned = () => !!callerGone?.() && child.inFlight <= 1;
+    if (abandoned()) throw new SpawnCancelledError();
+    await acquireSpawnSlot(abandoned, callerSignal);
     acquiredSpawnSlot = true;
+    if (abandoned()) throw new SpawnCancelledError();
     waitUntilReady = await launchChild(child, token, baseUrl);
     await waitUntilReady();
     pending.resolve();
@@ -522,6 +603,12 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
       throw err;
     }
     pending.reject(err);
+    if (err instanceof SpawnCancelledError) {
+      process.stderr.write(`[s1:${credHash}] caller disconnected before spawn; not starting child\n`);
+      // The victim, if any, keeps retiring on its own exit watch.
+      forgetChild(credHash, child);
+      throw err;
+    }
     if (!signalChild(child, "SIGKILL")) {
       process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
     }
@@ -646,9 +733,10 @@ export function evictIdleChildren(now = Date.now()): void {
     // process is already gone). A late `exit` then cannot delete a replacement
     // that reserved this hash before the old process actually died.
     if (!signalChild(child, "SIGTERM")) continue;
-    // Charge the slot until the process actually exits.
-    watchRetiringExit(child);
+    // Charge the slot until the process actually exits, and escalate to
+    // SIGKILL (then periodic SIGKILL) if it does not.
     forgetChild(hash, child);
+    retireChild(child);
   }
 }
 
@@ -763,7 +851,12 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
     let child: TenantChild;
     try {
-      child = await getOrSpawnChild(creds.token, creds.baseUrl);
+      child = await getOrSpawnChild(
+        creds.token,
+        creds.baseUrl,
+        () => clientGone || reply.raw.destroyed,
+        upstreamAbort.signal,
+      );
     } catch (err) {
       reply.raw.off("close", onClientClose);
       req.log.error({ err }, "failed to spawn purple-mcp child");
