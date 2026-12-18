@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `UPSTREAM_TIMEOUT_MS` (default `120000`) bounds each proxied request to a child. A timeout before response headers returns `504` (JSON-RPC `-32004`). The upstream fetch is aborted and the child released when the caller disconnects.
 - Idle-sweep eviction now escalates from SIGTERM to SIGKILL like capacity eviction, and keeps retrying SIGKILL on an evicted child that has not exited, so its slot is not held forever.
 - A caller that disconnects while waiting in the cold-start queue, or while waiting for an evicted child to exit, is dropped without spawning or evicting a child for it, and the cold-start permit goes to the next waiter.
+- A queued cold start shared by several callers for the same tenant is also dropped as soon as its last remaining caller disconnects, freeing its slot and its place in the queue.
 
 ### Security
 

@@ -168,6 +168,11 @@ interface TenantChild {
   * cancelled once every counted caller is gone.
   */
   goneWaiters: number;
+  /**
+   * While this child's cold start is queued, re-checks whether every caller
+   * has left (e.g. a joiner disconnected) and drops it from the queue.
+   */
+  recheckQueued: (() => void) | null;
   /** Resolves once the child is accepting HTTP, rejects if the spawn fails. */
   ready: Promise<void>;
   lastUsed: number;
@@ -209,7 +214,11 @@ class SpawnCancelledError extends Error {
  * `cancelled` fires while queued, the waiter leaves the queue (rejecting with
  * SpawnCancelledError) so it never starts a child for a departed caller.
  */
-async function acquireSpawnSlot(cancelled?: () => boolean, signal?: AbortSignal): Promise<void> {
+async function acquireSpawnSlot(
+  cancelled?: () => boolean,
+  signal?: AbortSignal,
+  subscribe?: (recheck: () => void) => () => void,
+): Promise<void> {
   if (cancelled?.()) throw new SpawnCancelledError();
   if (activeSpawns < maxConcurrentSpawns()) {
     activeSpawns++;
@@ -218,9 +227,7 @@ async function acquireSpawnSlot(cancelled?: () => boolean, signal?: AbortSignal)
   await new Promise<void>((resolve, reject) => {
     const waiter: SpawnWaiter = { resolve, reject, cancelled: false };
     spawnWaiters.push(waiter);
-    signal?.addEventListener(
-      "abort",
-      () => {
+    const onGone = () => {
         if (waiter.cancelled) return;
         // Keep waiting if another caller still needs this child.
         if (cancelled && !cancelled()) return;
@@ -229,10 +236,12 @@ async function acquireSpawnSlot(cancelled?: () => boolean, signal?: AbortSignal)
         if (i < 0) return;
         spawnWaiters.splice(i, 1);
         waiter.cancelled = true;
+        unsubscribe?.();
         reject(new SpawnCancelledError());
-      },
-      { once: true },
-    );
+    };
+    signal?.addEventListener("abort", onGone, { once: true });
+    let unsubscribe: (() => void) | undefined;
+    unsubscribe = subscribe?.(onGone);
   });
 }
 
@@ -503,6 +512,7 @@ async function getOrSpawnChild(
       if (markedGone || joined.booted) return;
       markedGone = true;
       joined.goneWaiters++;
+      joined.recheckQueued?.();
     };
     if (!joined.booted) {
       callerSignal?.addEventListener("abort", onJoinerGone, { once: true });
@@ -556,6 +566,7 @@ async function getOrSpawnChild(
     booted: false,
     inFlight: 1,
     goneWaiters: 0,
+    recheckQueued: null,
     ready: pending.promise,
     lastUsed: Date.now(),
     credHash,
@@ -588,7 +599,13 @@ async function getOrSpawnChild(
     const abandoned = () =>
       !!callerGone?.() && child.inFlight - child.goneWaiters <= 1;
     if (abandoned()) throw new SpawnCancelledError();
-    await acquireSpawnSlot(abandoned, callerSignal);
+    await acquireSpawnSlot(abandoned, callerSignal, (recheck) => {
+      child.recheckQueued = recheck;
+      return () => {
+        if (child.recheckQueued === recheck) child.recheckQueued = null;
+      };
+    });
+    child.recheckQueued = null;
     acquiredSpawnSlot = true;
     if (abandoned()) throw new SpawnCancelledError();
     waitUntilReady = await launchChild(child, token, baseUrl);

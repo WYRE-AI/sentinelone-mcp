@@ -643,6 +643,55 @@ writeFileSync(startupLog, "");
       // Only A and C were spawned; B never started.
       expect(pids()).toHaveLength(2);
     }, 15_000);
+    it("drops a queued tenant start when its last remaining caller disconnects", async () => {
+      process.env.MAX_CHILDREN = "2";
+      process.env.MAX_CONCURRENT_SPAWNS = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      const gate = join(mkdtempSync(join(root, "queue3-")), "gate");
+      process.env.SPAWN_GATE = gate;
+
+      // A holds the only cold-start permit until the gate opens.
+      const a = send("tok-q3-a", "https://q3-a.sentinelone.net").catch(() => null);
+      expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
+
+      // B's creating caller queues, then a second caller joins the same child.
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const b1 = send("tok-q3-b", "https://q3-b.sentinelone.net", ac1.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      const b2 = send("tok-q3-b", "https://q3-b.sentinelone.net", ac2.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      ac1.abort();
+      await b1;
+      // Let the server observe B1's disconnect before B2 leaves.
+      await new Promise((r) => setTimeout(r, 300));
+      // B2 is still connected, so B stays queued and its slot stays charged.
+      const busy = await app.inject({ method: "GET", url: "/health" });
+      expect(busy.json().tenants).toBe(2);
+
+      // The last caller for B leaves: B must leave the queue and free its slot.
+      ac2.abort();
+      await b2;
+      let tenantsAfter = -1;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        tenantsAfter = (await app.inject({ method: "GET", url: "/health" })).json().tenants;
+        if (tenantsAfter === 1) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(tenantsAfter).toBe(1);
+
+      delete process.env.SPAWN_GATE;
+      writeFileSync(gate, "serve");
+      expect((await a)?.status).toBe(200);
+      // C can use the freed slot; B is never spawned.
+      const rc = await send("tok-q3-c", "https://q3-c.sentinelone.net");
+      expect(rc.status).toBe(200);
+      await rc.text();
+      await new Promise((r) => setTimeout(r, 300));
+      expect(pids()).toHaveLength(2);
+    }, 15_000);
     it("does not evict or spawn for a caller that disconnects while waiting for an evicted child to exit", async () => {
       process.env.MAX_CHILDREN = "1";
       process.env.IDLE_EVICT_MS = "60000";
