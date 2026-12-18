@@ -234,11 +234,12 @@ const mappedLoopback = (littleEndian ? "0000000000000000FFFF0000" : "00000000000
 const ipv6Loopback = littleEndian ? "00000000000000000000000001000000" : "00000000000000000000000000000001";
 
 class ListenerOwnershipError extends Error {}
+class ProcfsReadError extends Error {}
 
-function procfsError(cause: unknown): Error {
+function procfsError(cause: unknown): ProcfsReadError {
   const code = (cause as NodeJS.ErrnoException)?.code ?? "unknown";
   const message = cause instanceof Error ? cause.message : String(cause);
-  return new Error(`procfs read failed (${code}): ${message}`, { cause });
+  return new ProcfsReadError(`procfs read failed (${code}): ${message}`, { cause });
 }
 
 // A process, thread or descriptor can disappear between listing and reading.
@@ -304,14 +305,20 @@ async function listenerOwnedBy(port: number, pid: number, host: "127.0.0.1" | ":
 
 async function verifyListener(child: TenantChild): Promise<void> {
   const proc = child.proc;
-  if (
-    !proc?.pid ||
-    !(await listenerOwnedBy(child.port, proc.pid, "127.0.0.1")) ||
-    proc.exitCode !== null ||
-    proc.signalCode !== null ||
-    children.get(child.credHash) !== child
-  ) {
-    throw new ListenerOwnershipError(`Cannot verify purple-mcp listener ownership on port ${child.port} for PID ${proc?.pid}`);
+  try {
+    if (
+      !proc?.pid ||
+      !(await listenerOwnedBy(child.port, proc.pid, "127.0.0.1")) ||
+      proc.exitCode !== null ||
+      proc.signalCode !== null ||
+      children.get(child.credHash) !== child
+    ) {
+      throw new ListenerOwnershipError("Cannot verify purple-mcp listener ownership");
+    }
+  } catch (err) {
+    // During readiness the request handler doesn't yet have the child.
+    process.stderr.write(`[s1:${child.credHash}] listener check on port ${child.port} for PID ${proc?.pid}: ${err}\n`);
+    throw err;
   }
 }
 
@@ -1198,7 +1205,9 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
     const failSpawn = (err: unknown) => {
       reply.raw.off("close", onClientClose);
-      req.log.error({ err }, "failed to spawn purple-mcp child");
+      if (!(err instanceof ProcfsReadError || err instanceof ListenerOwnershipError)) {
+        req.log.error({ err }, "failed to spawn purple-mcp child");
+      }
       if (err instanceof SpawnRetryableError) {
         reply.code(503).header("retry-after", "5");
         return {
@@ -1211,13 +1220,16 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
           },
         };
       }
+      const reason = err instanceof ProcfsReadError
+        ? "purple-mcp listener check unavailable"
+        : err instanceof Error ? err.message : String(err);
       reply.code(502);
       return {
         jsonrpc: "2.0",
         id: null,
         error: {
           code: -32002,
-          message: `Failed to start SentinelOne MCP server: ${err instanceof Error ? err.message : String(err)}`,
+          message: `Failed to start SentinelOne MCP server: ${reason}`,
         },
       };
     };
