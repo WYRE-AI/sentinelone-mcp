@@ -19,6 +19,13 @@
  *   - Look up (or lazily spawn) a purple-mcp child for that tenant on a
  *     private loopback port. Children are cached in-memory keyed by a hash
  *     of the credentials.
+ *   - Bound concurrent tenant children to fit container memory (cgroup-aware
+ *     default for MAX_CHILDREN), evicting the least-recently-used idle child
+ *     (inFlight === 0) when at capacity and waiting for it to exit before
+ *     spawning a replacement.
+ *   - Serialize cold spawns (MAX_CONCURRENT_SPAWNS, default 1) so bursts of
+ *     distinct tenants do not saturate small CPU budgets (e.g. 0.25 vCPU)
+ *     and push child startups past SPAWN_READY_TIMEOUT_MS.
  *   - Proxy the request body + content-type + accept headers to the child's
  *     own /mcp endpoint, stream the response back to the caller.
  *   - Evict idle children after IDLE_EVICT_MS to bound memory.
@@ -30,6 +37,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import Fastify, { type FastifyInstance } from "fastify";
 import { readTenantCredentials } from "./credentials.js";
@@ -44,6 +52,59 @@ import { hashCreds } from "./tenant-key.js";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const PURPLE_MCP_DIR = process.env.PURPLE_MCP_DIR ?? "/opt/purple-mcp";
+
+const DEFAULT_MAX_CHILDREN = 50;
+// Empirical footprint on Python 3.14 + Node 22: Node wrapper ~80-100 MiB RSS,
+// each purple-mcp child ~160-175 MiB RSS. Reserve 140 MiB for the wrapper/OS
+// and budget 180 MiB per child so a 0.5Gi (512 MiB) container defaults to 2
+// children (~396 MiB) instead of spawning a 3rd (~556 MiB) and OOM-thrashing.
+const WRAPPER_MEMORY_RESERVE_BYTES = 140 * 1024 * 1024;
+const PER_CHILD_MEMORY_BYTES = 180 * 1024 * 1024;
+const CGROUP_UNLIMITED_THRESHOLD = 2 ** 50; // ~1 PiB; cgroup v1 reports ~2^63 when unlimited
+
+/**
+ * Compute the default MAX_CHILDREN cap for a container memory limit.
+ * Returns 50 when memory is unlimited (null / host / large VM).
+ */
+export function computeDefaultMaxChildren(memoryLimitBytes: number | null): number {
+  if (
+    memoryLimitBytes == null ||
+    !Number.isFinite(memoryLimitBytes) ||
+    memoryLimitBytes <= 0 ||
+    memoryLimitBytes >= CGROUP_UNLIMITED_THRESHOLD
+  ) {
+    return DEFAULT_MAX_CHILDREN;
+  }
+  const available = memoryLimitBytes - WRAPPER_MEMORY_RESERVE_BYTES;
+  const fit = Math.floor(available / PER_CHILD_MEMORY_BYTES);
+  return Math.min(DEFAULT_MAX_CHILDREN, Math.max(1, fit));
+}
+
+function readCgroupMemoryLimitBytes(): number | null {
+  for (const path of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
+    try {
+      const raw = readFileSync(path, "utf8").trim();
+      if (!raw || raw === "max") continue;
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0 && n < CGROUP_UNLIMITED_THRESHOLD) {
+        return n;
+      }
+    } catch (err) {
+      // A missing file is expected off Linux or on the other cgroup version.
+      // Anything else (e.g. EACCES) is unexpected: log it, without credentials.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        process.stderr.write(
+          `[s1] could not read cgroup memory limit from ${path} (${code ?? String(err)}); using default MAX_CHILDREN ${DEFAULT_MAX_CHILDREN} unless MAX_CHILDREN is set\n`,
+        );
+      }
+    }
+  }
+  return null;
+}
+
+const detectedDefaultMaxChildren = computeDefaultMaxChildren(readCgroupMemoryLimitBytes());
+
 // Keep a spawned purple-mcp child warm for 60 min by default. The child has a
 // heavy (~10s+) cold start (pandas/fastmcp/uvicorn imports), and the gateway
 // enforces a short per-vendor tool-fetch timeout — so an aggressive idle evict
@@ -52,21 +113,42 @@ const PURPLE_MCP_DIR = process.env.PURPLE_MCP_DIR ?? "/opt/purple-mcp";
 function idleEvictMs(): number {
   return Number(process.env.IDLE_EVICT_MS ?? 60 * 60 * 1000); // 60 min
 }
-// Hard cap on distinct concurrent tenant children. Without this, a burst of
-// distinct tenants can spawn unbounded purple-mcp processes (each with real
-// memory/CPU footprint), risking resource exhaustion for the whole gateway.
-// We deliberately reject NEW tenant capacity rather than evicting an existing
-// child to make room. lastUsed is bumped at request start, so an LRU-style
-// evict could kill a child mid-flight on a concurrent request from that same
-// tenant. In-flight spawns reserve a map slot before the first await and
-// count toward this cap; rejecting is still safer than evicting a live child.
+
+// Hard cap on distinct concurrent tenant children. When unset or invalid,
+// defaults to a cgroup-memory-aware cap (2 on 0.5Gi, 4 on 1Gi, up to 50 on
+// large/unlimited hosts). When at capacity, an idle booted child (inFlight === 0)
+// is evicted LRU and waited on to exit before spawning the replacement; if all
+// children are still starting or actively serving requests, the new tenant is
+// rejected with 502 rather than killing an in-flight request.
 function maxChildren(): number {
   const raw = process.env.MAX_CHILDREN;
-  if (raw == null || raw.trim() === "") return 50;
+  if (raw == null || raw.trim() === "") return detectedDefaultMaxChildren;
   const n = Number(raw);
   // A non-numeric or non-positive value must not disable the cap. `NaN >= n`
   // is false, which would let every new tenant through.
-  if (!Number.isInteger(n) || n < 1) return 50;
+  if (!Number.isInteger(n) || n < 1) return detectedDefaultMaxChildren;
+  return n;
+}
+
+// Upper bound on one proxied request to a purple-mcp child, from sending the
+// request until its response body has fully streamed back. Without it, a child
+// that never answers (or a client that stops reading a stream) keeps the
+// request's inFlight count above zero, so the child can never be evicted and,
+// with the small cgroup-derived cap, pins a tenant slot.
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 120_000;
+function upstreamTimeoutMs(): number {
+  const raw = process.env.UPSTREAM_TIMEOUT_MS;
+  if (raw == null || raw.trim() === "") return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  return n;
+}
+
+function maxConcurrentSpawns(): number {
+  const raw = process.env.MAX_CONCURRENT_SPAWNS;
+  if (raw == null || raw.trim() === "") return 1;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) return 1;
   return n;
 }
 
@@ -78,6 +160,19 @@ interface TenantChild {
   proc: ChildProcess | null;
   /** True once the child is accepting HTTP. Idle eviction skips earlier states. */
   booted: boolean;
+  /** Active /mcp requests currently using or awaiting this child. */
+  inFlight: number;
+  /**
+  * Callers counted in inFlight that disconnected while this child was still
+  * starting. They no longer need the child, so a queued cold start may be
+  * cancelled once every counted caller is gone.
+  */
+  goneWaiters: number;
+  /**
+   * While this child's cold start is queued, re-checks whether every caller
+   * has left (e.g. a joiner disconnected) and drops it from the queue.
+   */
+  recheckQueued: (() => void) | null;
   /** Resolves once the child is accepting HTTP, rejects if the spawn fails. */
   ready: Promise<void>;
   lastUsed: number;
@@ -85,8 +180,80 @@ interface TenantChild {
 }
 
 const children = new Map<string, TenantChild>();
+/**
+ * Evicted children that have been signalled but whose exit is not yet
+ * observed. They keep counting toward MAX_CHILDREN (they still hold memory)
+ * until their 'exit' event fires.
+ */
+const retiring = new Set<TenantChild>();
+/** Slots charged against MAX_CHILDREN: cached children plus retiring ones. */
+function occupiedSlots(): number {
+  return children.size + retiring.size;
+}
 /** Set by shutdown so a spawn still in allocatePort does not outlive the process. */
 let shuttingDown = false;
+
+// FIFO semaphore bounding concurrent purple-mcp cold starts.
+let activeSpawns = 0;
+interface SpawnWaiter {
+  resolve: () => void;
+  reject: (err: unknown) => void;
+  /** Set once the waiter gave up (caller disconnected) before being served. */
+  cancelled: boolean;
+}
+const spawnWaiters: SpawnWaiter[] = [];
+
+class SpawnCancelledError extends Error {
+  constructor() {
+    super("client disconnected before its purple-mcp child was started");
+  }
+}
+
+/**
+ * Take a cold-start permit, waiting in FIFO order if all are busy. If
+ * `cancelled` fires while queued, the waiter leaves the queue (rejecting with
+ * SpawnCancelledError) so it never starts a child for a departed caller.
+ */
+async function acquireSpawnSlot(
+  cancelled?: () => boolean,
+  signal?: AbortSignal,
+  subscribe?: (recheck: () => void) => () => void,
+): Promise<void> {
+  if (cancelled?.()) throw new SpawnCancelledError();
+  if (activeSpawns < maxConcurrentSpawns()) {
+    activeSpawns++;
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const waiter: SpawnWaiter = { resolve, reject, cancelled: false };
+    spawnWaiters.push(waiter);
+    const onGone = () => {
+        if (waiter.cancelled) return;
+        // Keep waiting if another caller still needs this child.
+        if (cancelled && !cancelled()) return;
+        const i = spawnWaiters.indexOf(waiter);
+        // Not queued any more: the permit was already handed to this waiter.
+        if (i < 0) return;
+        spawnWaiters.splice(i, 1);
+        waiter.cancelled = true;
+        unsubscribe?.();
+        reject(new SpawnCancelledError());
+    };
+    signal?.addEventListener("abort", onGone, { once: true });
+    let unsubscribe: (() => void) | undefined;
+    unsubscribe = subscribe?.(onGone);
+  });
+}
+
+function releaseSpawnSlot(): void {
+  // Hand the permit to the next waiter still in the queue.
+  const next = spawnWaiters.shift();
+  if (next) {
+    next.resolve();
+  } else {
+    activeSpawns = Math.max(0, activeSpawns - 1);
+  }
+}
 
 /** Interpreter + cwd resolved per spawn so tests can point at a missing binary. */
 function resolvePurpleMcpLaunch(): { python: string; cwd: string } {
@@ -146,6 +313,9 @@ async function waitForReady(
         body: JSON.stringify({ jsonrpc: "2.0", id: "ping", method: "ping" }),
         signal: AbortSignal.timeout(2000),
       });
+      await res.body?.cancel().catch((err: unknown) => {
+        process.stderr.write(`[s1] readiness probe body cancel failed on port ${port}: ${err}\n`);
+      });
       // 2xx, 4xx, 405, etc. all mean it's listening
       if (res.status > 0) return;
     } catch {
@@ -182,6 +352,108 @@ function signalChild(child: TenantChild, signal: NodeJS.Signals): boolean {
   }
 }
 
+/**
+ * Terminate a child and wait for it to exit so its RSS (~160 MiB) is released
+ * back to the OS before a replacement child allocates memory.
+ * Returns true only once the exit is observed (or the process never started).
+ */
+async function terminateAndWait(child: TenantChild, graceMs = 2_000): Promise<boolean> {
+  const proc = child.proc;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return true;
+
+  const waitExit = (ms: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve(true);
+        return;
+      }
+      const onExit = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        proc.off("exit", onExit);
+        resolve(false);
+      }, ms);
+      timer.unref();
+      proc.once("exit", onExit);
+    });
+
+  signalChild(child, "SIGTERM");
+  if (await waitExit(graceMs)) return true;
+  signalChild(child, "SIGKILL");
+  return waitExit(1_000);
+}
+
+/** Keep a retiring child charged against the cap until it has exited. */
+function watchRetiringExit(child: TenantChild): void {
+  const proc = child.proc;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  retiring.add(child);
+  proc.once("exit", () => retiring.delete(child));
+  if (proc.exitCode !== null || proc.signalCode !== null) retiring.delete(child);
+}
+
+/**
+ * Finish retiring an evicted child the way capacity eviction does: SIGTERM,
+ * grace, SIGKILL, wait. A child that still has not exited keeps its slot
+ * charged and is sent SIGKILL again periodically until its exit is observed,
+ * so a sweep-evicted child that ignores SIGTERM cannot hold a slot forever.
+ */
+const RETIRING_REKILL_MS = 5_000;
+function retireChild(child: TenantChild): void {
+  watchRetiringExit(child);
+  if (!retiring.has(child)) return;
+  void terminateAndWait(child).then((exited) => {
+    if (exited || !retiring.has(child)) return;
+    process.stderr.write(
+      `[s1:${child.credHash}] evicted child still alive after SIGKILL; retrying SIGKILL every ${RETIRING_REKILL_MS}ms\n`,
+    );
+    keepKillingUntilExit(child);
+  });
+}
+
+/** Re-send SIGKILL every RETIRING_REKILL_MS until the retiring child exits. */
+function keepKillingUntilExit(child: TenantChild): void {
+  const timer = setInterval(() => {
+    if (!retiring.has(child)) {
+      clearInterval(timer);
+      return;
+    }
+    signalChild(child, "SIGKILL");
+  }, RETIRING_REKILL_MS);
+  timer.unref();
+}
+
+/** Bounded wait for evicted children whose exit is not yet observed. */
+const RETIRING_WAIT_MS = 3_000;
+
+/** Resolve when any retiring child exits, or after ms. */
+function waitForAnyRetiringExit(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const procs = [...retiring].map((c) => c.proc).filter((p): p is ChildProcess => !!p);
+    const done = () => {
+      clearTimeout(timer);
+      for (const p of procs) p.off("exit", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    timer.unref();
+    for (const p of procs) p.once("exit", done);
+  });
+}
+
+function findLruIdleChild(): TenantChild | null {
+  let victim: TenantChild | null = null;
+  for (const child of children.values()) {
+    if (!child.booted || child.inFlight > 0) continue;
+    if (!victim || child.lastUsed < victim.lastUsed) {
+      victim = child;
+    }
+  }
+  return victim;
+}
+
 function deferredReady(): {
   promise: Promise<void>;
   resolve: () => void;
@@ -199,36 +471,102 @@ function deferredReady(): {
   return { promise, resolve, reject };
 }
 
-async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantChild> {
+/**
+ * Look up or spawn a tenant child and increment `child.inFlight` for the
+ * caller. Callers MUST decrement `child.inFlight` once their request finishes.
+ */
+async function getOrSpawnChild(
+  token: string,
+  baseUrl: string,
+  callerGone?: () => boolean,
+  callerSignal?: AbortSignal,
+): Promise<TenantChild> {
   const credHash = hashCreds(token, baseUrl);
-  const existing = children.get(credHash);
+  let existing = children.get(credHash);
+  if (!existing && retiring.size > 0 && occupiedSlots() >= maxChildren()) {
+    // Evicted children that have not exited yet still hold their slots. Give
+    // them a bounded time to exit before deciding whether to evict or reject.
+    const deadline = Date.now() + RETIRING_WAIT_MS;
+    while (
+      retiring.size > 0 &&
+      occupiedSlots() >= maxChildren() &&
+      !children.has(credHash) &&
+      Date.now() < deadline
+    ) {
+      await waitForAnyRetiringExit(Math.max(1, deadline - Date.now()));
+    }
+    existing = children.get(credHash);
+  }
+  // The caller left while waiting for evicted children to exit: don't evict
+  // or spawn anything for it.
+  if (!existing && callerGone?.()) throw new SpawnCancelledError();
   if (existing) {
     existing.lastUsed = Date.now();
+    existing.inFlight++;
+    // Track this joiner's disconnect while the shared child is still
+    // starting, so the queued cold start can be cancelled if every caller
+    // has left. inFlight itself is released by the handler as usual.
+    const joined = existing;
+    let markedGone = false;
+    const onJoinerGone = () => {
+      if (markedGone || joined.booted) return;
+      markedGone = true;
+      joined.goneWaiters++;
+      joined.recheckQueued?.();
+    };
+    if (!joined.booted) {
+      callerSignal?.addEventListener("abort", onJoinerGone, { once: true });
+      if (callerGone?.()) onJoinerGone();
+    }
     // The cached child may still be in its cold start. Wait for that spawn
     // instead of proxying to a port that is not listening yet.
-    await existing.ready;
-    return existing;
+    try {
+      await existing.ready;
+      return existing;
+    } catch (err) {
+      existing.inFlight = Math.max(0, existing.inFlight - 1);
+      if (markedGone) existing.goneWaiters = Math.max(0, existing.goneWaiters - 1);
+      throw err;
+    } finally {
+      callerSignal?.removeEventListener("abort", onJoinerGone);
+    }
   }
 
   // Cache miss: we're about to spawn a NEW tenant child. If we're already at
-  // capacity, refuse rather than evict — see MAX_CHILDREN comment above for
-  // why eviction isn't safe here. In-flight reservations already sit in
-  // `children`, so this count includes spawns that have not finished booting.
+  // capacity, evict the least-recently-used booted idle child (inFlight === 0)
+  // so multi-tenant traffic on small containers (e.g. 0.5Gi) rotates cleanly
+  // without OOM-thrashing or killing an in-flight request. If every child is
+  // still starting or actively serving a request, reject with 502.
   const max = maxChildren();
-  if (children.size >= max) {
-    throw new Error(
-      `Tenant capacity limit reached (${max} concurrent SentinelOne tenants); try again shortly`,
+  let victim: TenantChild | null = null;
+  // Retiring children (evicted, exit not yet observed) still count: they hold
+  // memory until they exit.
+  if (occupiedSlots() >= max) {
+    // If retiring children alone fill the budget, don't evict a live idle
+    // child on top of them; wait for those exits instead.
+    victim = retiring.size >= max ? null : findLruIdleChild();
+    if (!victim) {
+      throw new Error(
+        `Tenant capacity limit reached (${max} concurrent SentinelOne tenants); try again shortly`,
+      );
+    }
+    process.stderr.write(
+      `[s1:${victim.credHash}] evicting LRU idle child to make room for ${credHash}\n`,
     );
+    forgetChild(victim.credHash, victim);
   }
 
-  // Reserve the slot synchronously, before allocatePort() or spawn yield.
-  // Otherwise two callers for the same tenant can both miss the cache, and
-  // two distinct tenants can both pass the capacity check.
+  // Reserve the slot synchronously, before any await. Otherwise two callers
+  // for the same tenant can both miss the cache, and two distinct tenants can
+  // both pass the capacity check.
   const pending = deferredReady();
   const child: TenantChild = {
     port: 0,
     proc: null,
     booted: false,
+    inFlight: 1,
+    goneWaiters: 0,
+    recheckQueued: null,
     ready: pending.promise,
     lastUsed: Date.now(),
     credHash,
@@ -236,12 +574,46 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
   children.set(credHash, child);
 
   let waitUntilReady: (() => Promise<void>) | undefined;
+  let acquiredSpawnSlot = false;
+  // Set when a retained still-starting child takes over the spawn permit.
+  let spawnSlotHandedOff = false;
   try {
+    if (victim) {
+      // Never launch the replacement while the evicted child may still hold
+      // its memory. Keep the victim charged against the cap until it exits.
+      watchRetiringExit(victim);
+      if (!(await terminateAndWait(victim))) {
+        process.stderr.write(
+          `[s1:${victim.credHash}] evicted child did not exit after SIGKILL; refusing replacement for ${credHash}\n`,
+        );
+        keepKillingUntilExit(victim);
+        throw new Error(
+          `Tenant capacity limit reached (${max} concurrent SentinelOne tenants): evicted child has not exited; try again shortly`,
+        );
+      }
+      retiring.delete(victim);
+    }
+    // Drop a caller that left while queued (or while the victim exited)
+    // before starting a child nobody will use. Another caller for the same
+    // tenant that joined meanwhile still needs the child.
+    const abandoned = () =>
+      !!callerGone?.() && child.inFlight - child.goneWaiters <= 1;
+    if (abandoned()) throw new SpawnCancelledError();
+    await acquireSpawnSlot(abandoned, callerSignal, (recheck) => {
+      child.recheckQueued = recheck;
+      return () => {
+        if (child.recheckQueued === recheck) child.recheckQueued = null;
+      };
+    });
+    child.recheckQueued = null;
+    acquiredSpawnSlot = true;
+    if (abandoned()) throw new SpawnCancelledError();
     waitUntilReady = await launchChild(child, token, baseUrl);
     await waitUntilReady();
     pending.resolve();
     return child;
   } catch (err) {
+    child.inFlight = Math.max(0, child.inFlight - 1);
     if (
       err instanceof Error &&
       err.message.startsWith("purple-mcp child did not become ready within") &&
@@ -255,21 +627,39 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
       child.ready = followUp.promise;
       pending.reject(err);
       process.stderr.write(`[s1:${credHash}] keeping still-starting child after ready timeout\n`);
-      void waitUntilReady().then(followUp.resolve, (followUpError) => {
-        followUp.reject(followUpError);
-        if (!signalChild(child, "SIGKILL")) {
-          process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
-        }
-        forgetChild(credHash, child);
-      });
+      // The child keeps starting, so it keeps its spawn permit until the
+      // follow-up wait ends (ready, exited, or second timeout + kill).
+      const handOff = acquiredSpawnSlot;
+      spawnSlotHandedOff = handOff;
+      void waitUntilReady()
+        .then(followUp.resolve, (followUpError) => {
+          followUp.reject(followUpError);
+          if (!signalChild(child, "SIGKILL")) {
+            process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
+          }
+          forgetChild(credHash, child);
+        })
+        .finally(() => {
+          if (handOff) releaseSpawnSlot();
+        });
       throw err;
     }
     pending.reject(err);
+    if (err instanceof SpawnCancelledError) {
+      process.stderr.write(`[s1:${credHash}] caller disconnected before spawn; not starting child\n`);
+      // The victim, if any, keeps retiring on its own exit watch.
+      forgetChild(credHash, child);
+      throw err;
+    }
     if (!signalChild(child, "SIGKILL")) {
       process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
     }
     forgetChild(credHash, child);
     throw err;
+  } finally {
+    if (acquiredSpawnSlot && !spawnSlotHandedOff) {
+      releaseSpawnSlot();
+    }
   }
 }
 
@@ -377,16 +767,18 @@ async function launchChild(
 export function evictIdleChildren(now = Date.now()): void {
   const idleMs = idleEvictMs();
   for (const [hash, child] of children) {
-    // A reserved child may not have a process yet. Removing it now would let
-    // launchChild finish untracked, and a later `exit` would not be this child.
-    if (!child.booted) continue;
+    // Skip children that are still starting or actively serving a request.
+    if (!child.booted || child.inFlight > 0) continue;
     if (now - child.lastUsed <= idleMs) continue;
     process.stderr.write(`[s1:${hash}] evicting idle child after ${idleMs}ms\n`);
     // Signal first. Only drop the entry if the signal was delivered (or the
     // process is already gone). A late `exit` then cannot delete a replacement
     // that reserved this hash before the old process actually died.
     if (!signalChild(child, "SIGTERM")) continue;
+    // Charge the slot until the process actually exits, and escalate to
+    // SIGKILL (then periodic SIGKILL) if it does not.
     forgetChild(hash, child);
+    retireChild(child);
   }
 }
 
@@ -436,7 +828,7 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
   app.get("/health", async () => ({
     status: "ok",
-    tenants: children.size,
+    tenants: occupiedSlots(),
     maxTenants: maxChildren(),
   }));
 
@@ -484,10 +876,31 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
       };
     }
 
+    // Watch the client connection from before the child lookup, so a caller
+    // that disconnects while its child is starting or while the child has not
+    // yet sent response headers still releases this request's inFlight count
+    // and cancels the upstream fetch.
+    const upstreamAbort = new AbortController();
+    let clientGone = false;
+    let timedOut = false;
+    const onClientClose = () => {
+      if (reply.raw.writableEnded) return;
+      clientGone = true;
+      upstreamAbort.abort();
+    };
+    reply.raw.once("close", onClientClose);
+    if (reply.raw.destroyed) onClientClose();
+
     let child: TenantChild;
     try {
-      child = await getOrSpawnChild(creds.token, creds.baseUrl);
+      child = await getOrSpawnChild(
+        creds.token,
+        creds.baseUrl,
+        () => clientGone || reply.raw.destroyed,
+        upstreamAbort.signal,
+      );
     } catch (err) {
+      reply.raw.off("close", onClientClose);
       req.log.error({ err }, "failed to spawn purple-mcp child");
       reply.code(502);
       return {
@@ -498,6 +911,21 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
           message: `Failed to start SentinelOne MCP server: ${err instanceof Error ? err.message : String(err)}`,
         },
       };
+    }
+
+    let released = false;
+    const releaseChild = () => {
+      if (released) return;
+      released = true;
+      child.inFlight = Math.max(0, child.inFlight - 1);
+      child.lastUsed = Date.now();
+    };
+
+    if (clientGone || reply.raw.destroyed) {
+      // Caller left while the child was being looked up or started.
+      releaseChild();
+      reply.raw.off("close", onClientClose);
+      return reply;
     }
 
     child.lastUsed = Date.now();
@@ -514,14 +942,34 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
     const body = req.body as Buffer | undefined;
 
-    let upstreamRes: Response;
-    try {
-      upstreamRes = await fetch(upstream, {
-        method: "POST",
-        headers: fwdHeaders,
-        body: body ? new Uint8Array(body) : undefined,
-      });
-    } catch (err) {
+    // One deadline covers the wait for response headers and the whole body
+    // stream. Aborting the signal also cancels the body stream.
+    const timeoutMs = upstreamTimeoutMs();
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      upstreamAbort.abort();
+    }, timeoutMs);
+    deadline.unref();
+
+    const failUpstream = (err: unknown) => {
+      releaseChild();
+      clearTimeout(deadline);
+      if (clientGone || reply.raw.destroyed) {
+        // Nobody is left to read a response.
+        return reply;
+      }
+      if (timedOut) {
+        req.log.error({ timeoutMs }, "upstream request timed out");
+        reply.code(504);
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32004,
+            message: `SentinelOne MCP server did not finish responding within ${timeoutMs}ms`,
+          },
+        };
+      }
       req.log.error({ err }, "upstream fetch failed");
       reply.code(502);
       return {
@@ -532,6 +980,18 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
           message: `purple-mcp upstream unreachable: ${err instanceof Error ? err.message : String(err)}`,
         },
       };
+    };
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetch(upstream, {
+        method: "POST",
+        headers: fwdHeaders,
+        body: body ? new Uint8Array(body) : undefined,
+        signal: upstreamAbort.signal,
+      });
+    } catch (err) {
+      return failUpstream(err);
     }
 
     // Mirror upstream status + relevant headers, then stream the body.
@@ -551,12 +1011,43 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
     });
 
     if (!upstreamRes.body) {
+      releaseChild();
+      clearTimeout(deadline);
       return reply.send();
     }
     // Stream the body through. Fastify accepts a Node Readable, so convert.
-    const { Readable } = await import("node:stream");
-    const nodeStream = Readable.fromWeb(upstreamRes.body as any);
-    return reply.send(nodeStream);
+    try {
+      const { Readable } = await import("node:stream");
+      const nodeStream = Readable.fromWeb(upstreamRes.body as any);
+      const finish = () => {
+        releaseChild();
+        clearTimeout(deadline);
+      };
+      nodeStream.once("end", finish);
+      nodeStream.once("close", finish);
+      nodeStream.once("error", (err: Error) => {
+        finish();
+        if (timedOut) {
+          req.log.error({ timeoutMs }, "upstream response stream timed out");
+        } else if (!clientGone) {
+          req.log.error({ err }, "upstream response stream failed");
+        }
+        // Headers are already sent; end the client response.
+        if (!reply.raw.destroyed) reply.raw.destroy();
+      });
+      reply.raw.once("close", finish);
+      if (reply.raw.destroyed || clientGone) {
+        // Caller left before the stream was wired up.
+        upstreamAbort.abort();
+        finish();
+      }
+      return reply.send(nodeStream);
+    } catch (err) {
+      releaseChild();
+      clearTimeout(deadline);
+      upstreamAbort.abort();
+      throw err;
+    }
   });
 
   return app;
@@ -589,7 +1080,7 @@ export async function startHttpServer(opts: { logger?: false } = {}): Promise<Fa
 export function shutdownChildren(signal: string): void {
   shuttingDown = true;
   process.stderr.write(`[s1] received ${signal}, shutting down\n`);
-  for (const [, child] of children) {
+  for (const child of [...children.values(), ...retiring]) {
     if (!child.proc) continue;
     if (!signalChild(child, "SIGTERM")) {
       process.stderr.write(`[s1:${child.credHash}] shutdown signal failed\n`);

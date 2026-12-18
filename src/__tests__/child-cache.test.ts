@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -14,6 +15,7 @@ process.env.SPAWN_DELAY_MS = "150";
 const root = mkdtempSync(join(tmpdir(), "s1-cache-"));
 const python = join(root, "fake-python.mjs");
 const spawnLog = join(root, "spawns.log");
+const startupLog = join(root, "startup.log");
 process.env.PURPLE_MCP_PYTHON = python;
 process.env.PURPLE_MCP_DIR = root;
 process.env.SPAWN_LOG = spawnLog;
@@ -27,16 +29,42 @@ import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv;
 const port = Number(args[args.indexOf("--port") + 1]);
 if (process.env.SPAWN_LOG) appendFileSync(process.env.SPAWN_LOG, process.pid + "\\n");
+// Startup window: from process start until the HTTP server is listening.
+const mark = (event) => {
+  if (process.env.STARTUP_LOG) appendFileSync(process.env.STARTUP_LOG, process.pid + " " + event + " " + Date.now() + "\\n");
+};
+mark("start");
+if (process.env.IGNORE_SIGTERM === "1") {
+  // Simulate a child that does not exit on SIGTERM.
+  process.on("SIGTERM", () => {});
+} else if (process.env.EXIT_DELAY_MS) {
+  // Stay alive for a while after SIGTERM so tests can observe the exit gap.
+  process.on("SIGTERM", () => setTimeout(() => process.exit(0), Number(process.env.EXIT_DELAY_MS)));
+}
+process.on("exit", () => mark("exit"));
 const delay = Number(process.env.SPAWN_DELAY_MS || 0);
 function start(mode) {
   if (mode === "fail") {
     process.exit(1);
     return;
   }
-  http.createServer((_req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ jsonrpc: "2.0", id: null, result: { ok: true } }));
-  }).listen(port, "127.0.0.1");
+  http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const hang = process.env.HANG_MODE;
+      // Readiness probes are "ping"; only hang real forwarded requests.
+      if (hang && !body.includes('"ping"')) {
+        if (hang === "stream") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write("event: message\\ndata: ");
+        }
+        return; // never answer / never finish
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: null, result: { ok: true } }));
+    });
+  }).listen(port, "127.0.0.1", () => mark("ready"));
 }
 if (process.env.SPAWN_GATE) {
   // Bound idle time if a test is interrupted before it releases the gate.
@@ -56,6 +84,7 @@ if (process.env.SPAWN_GATE) {
 );
 chmodSync(python, 0o755);
 writeFileSync(spawnLog, "");
+writeFileSync(startupLog, "");
 
 const INITIALIZE = {
   jsonrpc: "2.0",
@@ -98,6 +127,12 @@ describe("tenant child cache", () => {
     process.env.SPAWN_LOG = spawnLog;
     process.env.SPAWN_MODE = "serve";
     delete process.env.SPAWN_GATE;
+    delete process.env.HANG_MODE;
+    delete process.env.EXIT_DELAY_MS;
+    delete process.env.IGNORE_SIGTERM;
+    delete process.env.UPSTREAM_TIMEOUT_MS;
+    delete process.env.MAX_CONCURRENT_SPAWNS;
+    process.env.STARTUP_LOG = startupLog;
   });
 
   afterEach(async () => {
@@ -106,10 +141,12 @@ describe("tenant child cache", () => {
     evictIdleChildren();
     await new Promise((r) => setTimeout(r, 30));
     writeFileSync(spawnLog, "");
+writeFileSync(startupLog, "");
   });
 
   afterAll(async () => {
     shutdownChildren("test");
+    app.server.closeAllConnections();
     await app.close();
     rmSync(root, { recursive: true, force: true });
   });
@@ -279,5 +316,418 @@ describe("tenant child cache", () => {
       expect(health.json().tenants).toBe(1);
       await new Promise((r) => setTimeout(r, 25));
     }
+  });
+
+  it("evicts the least-recently-used idle child when at MAX_CHILDREN", async () => {
+    process.env.MAX_CHILDREN = "2";
+    process.env.IDLE_EVICT_MS = "60000";
+
+    expect((await post("tok-lru-a", "https://lru-a.sentinelone.net")).statusCode).toBe(200);
+    await new Promise((r) => setTimeout(r, 15));
+    expect((await post("tok-lru-b", "https://lru-b.sentinelone.net")).statusCode).toBe(200);
+    expect(pids()).toHaveLength(2);
+
+    // Tenant C should evict Tenant A (LRU idle) and keep Tenant B warm.
+    expect((await post("tok-lru-c", "https://lru-c.sentinelone.net")).statusCode).toBe(200);
+    expect(pids()).toHaveLength(3);
+
+    const health = await app.inject({ method: "GET", url: "/health" });
+    expect(health.json().tenants).toBe(2);
+
+    // Tenant B is still warm (no new spawn).
+    expect((await post("tok-lru-b", "https://lru-b.sentinelone.net")).statusCode).toBe(200);
+    expect(pids()).toHaveLength(3);
+  });
+
+  type Mark = { pid: string; event: string; t: number };
+  function marks(): Mark[] {
+    return readFileSync(startupLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const [pid, event, t] = line.trim().split(" ");
+        return { pid: pid!, event: event!, t: Number(t) };
+      });
+  }
+  function markTime(pid: string, event: string): number | undefined {
+    return marks().find((m) => m.pid === pid && m.event === event)?.t;
+  }
+
+  it("serializes cold spawns when MAX_CONCURRENT_SPAWNS is 1", async () => {
+    process.env.MAX_CHILDREN = "2";
+    process.env.MAX_CONCURRENT_SPAWNS = "1";
+    process.env.SPAWN_DELAY_MS = "300";
+    process.env.IDLE_EVICT_MS = "60000";
+    writeFileSync(startupLog, "");
+
+    const [a, b] = await Promise.all([
+      post("tok-ser-a", "https://ser-a.sentinelone.net"),
+      post("tok-ser-b", "https://ser-b.sentinelone.net"),
+    ]);
+    expect(a.statusCode).toBe(200);
+    expect(b.statusCode).toBe(200);
+    const spawned = pids();
+    expect(spawned).toHaveLength(2);
+
+    // Compare startup windows (process start -> listening). Without the
+    // semaphore both children start together and the windows overlap.
+    const windows = spawned.map((pid) => ({
+      start: markTime(pid, "start")!,
+      ready: markTime(pid, "ready")!,
+    }));
+    for (const w of windows) {
+      expect(Number.isFinite(w.start)).toBe(true);
+      expect(Number.isFinite(w.ready)).toBe(true);
+    }
+    windows.sort((x, y) => x.start - y.start);
+    expect(windows[1]!.start).toBeGreaterThanOrEqual(windows[0]!.ready);
+  });
+
+  it("holds the spawn permit while a timed-out child keeps starting", async () => {
+    process.env.MAX_CHILDREN = "2";
+    process.env.MAX_CONCURRENT_SPAWNS = "1";
+    process.env.SPAWN_READY_TIMEOUT_MS = "500";
+    process.env.IDLE_EVICT_MS = "60000";
+    const gate = join(mkdtempSync(join(root, "permit-")), "gate");
+    process.env.SPAWN_GATE = gate;
+    writeFileSync(startupLog, "");
+
+    const first = await post("tok-permit-a", "https://permit-a.sentinelone.net");
+    expect(first.statusCode).toBe(502);
+    expect(first.json().error.message).toContain("did not become ready");
+    expect(pids()).toHaveLength(1);
+
+    // A is retained and still starting, so B must wait for the permit.
+    const second = post("tok-permit-b", "https://permit-b.sentinelone.net");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(pids()).toHaveLength(1);
+
+    writeFileSync(gate, "serve");
+    expect((await second).statusCode).toBe(200);
+    expect(pids()).toHaveLength(2);
+    const [pidA, pidB] = pids();
+    expect(markTime(pidB!, "start")!).toBeGreaterThanOrEqual(markTime(pidA!, "ready")!);
+  });
+
+  it("does not spawn a replacement until the evicted child has exited", async () => {
+    process.env.MAX_CHILDREN = "1";
+    process.env.IDLE_EVICT_MS = "60000";
+    process.env.EXIT_DELAY_MS = "700";
+    writeFileSync(startupLog, "");
+
+    expect((await post("tok-exit-a", "https://exit-a.sentinelone.net")).statusCode).toBe(200);
+    expect((await post("tok-exit-b", "https://exit-b.sentinelone.net")).statusCode).toBe(200);
+    const spawned = pids();
+    expect(spawned).toHaveLength(2);
+    const exitA = markTime(spawned[0]!, "exit");
+    const startB = markTime(spawned[1]!, "start");
+    expect(exitA).toBeDefined();
+    expect(startB!).toBeGreaterThanOrEqual(exitA!);
+  });
+
+  describe("upstream timeout and client abort (listening server)", () => {
+    let base = "";
+    beforeAll(async () => {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const addr = app.server.address();
+      base = "http://127.0.0.1:" + (addr && typeof addr === "object" ? addr.port : 0);
+    });
+
+    function send(token: string, baseUrl: string, signal?: AbortSignal) {
+      return fetch(base + "/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "x-s1-api-token": token,
+          "x-s1-console-url": baseUrl,
+        },
+        body: JSON.stringify(INITIALIZE),
+        signal,
+      });
+    }
+
+    async function tenants(): Promise<number> {
+      const h = await app.inject({ method: "GET", url: "/health" });
+      return h.json().tenants as number;
+    }
+
+    it.each(["headers", "stream"])(
+      "times out a hung upstream (%s) and frees the child for eviction",
+      async (mode) => {
+        process.env.MAX_CHILDREN = "1";
+        process.env.IDLE_EVICT_MS = "60000";
+        process.env.UPSTREAM_TIMEOUT_MS = "400";
+        process.env.HANG_MODE = mode;
+
+        const res = await send("tok-hang-" + mode, "https://hang.sentinelone.net");
+        if (mode === "headers") {
+          expect(res.status).toBe(504);
+          const body = (await res.json()) as { error: { code: number } };
+          expect(body.error.code).toBe(-32004);
+        } else {
+          expect(res.status).toBe(200);
+          // The stream is cut when the deadline passes.
+          await res.text().catch(() => "");
+        }
+
+        // The hung child is idle again, so another tenant can evict it.
+        delete process.env.HANG_MODE;
+        const other = await send("tok-after-" + mode, "https://after.sentinelone.net");
+        expect(other.status).toBe(200);
+        await other.text();
+        expect(pids()).toHaveLength(2);
+      },
+    );
+
+    it.each(["headers", "stream"])(
+      "releases the child when the client disconnects (%s)",
+      async (mode) => {
+        process.env.MAX_CHILDREN = "1";
+        process.env.IDLE_EVICT_MS = "60000";
+        process.env.HANG_MODE = mode;
+
+        const ac = new AbortController();
+        const pending = send("tok-abort-" + mode, "https://abort.sentinelone.net", ac.signal).catch(
+          () => null,
+        );
+        await new Promise((r) => setTimeout(r, 600));
+        expect(pids()).toHaveLength(1);
+        ac.abort();
+        await pending;
+        await new Promise((r) => setTimeout(r, 200));
+
+        delete process.env.HANG_MODE;
+        const other = await send("tok-after-abort-" + mode, "https://after-abort.sentinelone.net");
+        expect(other.status).toBe(200);
+        await other.text();
+        expect(pids()).toHaveLength(2);
+        expect(await tenants()).toBe(1);
+      },
+    );
+  });
+
+  function alive(pid: string): boolean {
+    try {
+      process.kill(Number(pid), 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (cond()) return true;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return cond();
+  }
+
+  it("escalates idle-sweep eviction to SIGKILL and frees the slot", async () => {
+    process.env.MAX_CHILDREN = "1";
+    process.env.IDLE_EVICT_MS = "60000";
+    process.env.IGNORE_SIGTERM = "1";
+    writeFileSync(startupLog, "");
+
+    expect((await post("tok-sweep-a", "https://sweep-a.sentinelone.net")).statusCode).toBe(200);
+    const [pidA] = pids();
+    expect(pidA).toBeDefined();
+
+    evictIdleChildren(Date.now() + 120_000);
+    // Still alive right after SIGTERM: the slot stays charged while it retires.
+    expect(alive(pidA!)).toBe(true);
+    let health = await app.inject({ method: "GET", url: "/health" });
+    expect(health.json().tenants).toBe(1);
+
+    // SIGKILL follows the 2 s grace period.
+    expect(await waitFor(() => !alive(pidA!), 4_500)).toBe(true);
+    // SIGKILL skips the child exit handler; process exit is observed by the wrapper.
+    health = await app.inject({ method: "GET", url: "/health" });
+    expect(health.json().tenants).toBe(0);
+
+    delete process.env.IGNORE_SIGTERM;
+    expect((await post("tok-sweep-b", "https://sweep-b.sentinelone.net")).statusCode).toBe(200);
+  }, 10_000);
+
+  describe("caller disconnect while queued (listening server)", () => {
+    let base = "";
+    beforeAll(async () => {
+      if (!app.server.listening) await app.listen({ host: "127.0.0.1", port: 0 });
+      const addr = app.server.address();
+      base = "http://127.0.0.1:" + (addr && typeof addr === "object" ? addr.port : 0);
+    });
+
+    function send(token: string, baseUrl: string, signal?: AbortSignal) {
+      return fetch(base + "/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "x-s1-api-token": token,
+          "x-s1-console-url": baseUrl,
+        },
+        body: JSON.stringify(INITIALIZE),
+        signal,
+      });
+    }
+
+    it("does not spawn a child for a caller that disconnects in the cold-start queue", async () => {
+      process.env.MAX_CHILDREN = "3";
+      process.env.MAX_CONCURRENT_SPAWNS = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      const gate = join(mkdtempSync(join(root, "queue-")), "gate");
+      process.env.SPAWN_GATE = gate;
+
+      // A holds the only cold-start permit until the gate opens.
+      const a = send("tok-q-a", "https://q-a.sentinelone.net").catch(() => null);
+      expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
+
+      // B queues behind A, then disconnects.
+      const ac = new AbortController();
+      const b = send("tok-q-b", "https://q-b.sentinelone.net", ac.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(pids()).toHaveLength(1);
+      ac.abort();
+      await b;
+      await new Promise((r) => setTimeout(r, 200));
+
+      delete process.env.SPAWN_GATE;
+      writeFileSync(gate, "serve");
+      const ra = await a;
+      expect(ra?.status).toBe(200);
+
+      // C queues after B left and must get the permit once A is ready.
+      const rc = await send("tok-q-c", "https://q-c.sentinelone.net");
+      expect(rc.status).toBe(200);
+      await rc.text();
+      await new Promise((r) => setTimeout(r, 300));
+      // Only A and C were ever spawned.
+      expect(pids()).toHaveLength(2);
+    }, 15_000);
+
+    it("does not spawn a queued child after every caller for that tenant disconnects", async () => {
+      process.env.MAX_CHILDREN = "3";
+      process.env.MAX_CONCURRENT_SPAWNS = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      const gate = join(mkdtempSync(join(root, "queue2-")), "gate");
+      process.env.SPAWN_GATE = gate;
+
+      const a = send("tok-q2-a", "https://q2-a.sentinelone.net").catch(() => null);
+      expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
+
+      // Two callers for tenant B queue behind A on one shared child.
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const b1 = send("tok-q2-b", "https://q2-b.sentinelone.net", ac1.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      const b2 = send("tok-q2-b", "https://q2-b.sentinelone.net", ac2.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(pids()).toHaveLength(1);
+      ac1.abort();
+      await b1;
+      ac2.abort();
+      await b2;
+      await new Promise((r) => setTimeout(r, 200));
+
+      delete process.env.SPAWN_GATE;
+      writeFileSync(gate, "serve");
+      expect((await a)?.status).toBe(200);
+      const rc = await send("tok-q2-c", "https://q2-c.sentinelone.net");
+      expect(rc.status).toBe(200);
+      await rc.text();
+      await new Promise((r) => setTimeout(r, 300));
+      // Only A and C were spawned; B never started.
+      expect(pids()).toHaveLength(2);
+    }, 15_000);
+    it("drops a queued tenant start when its last remaining caller disconnects", async () => {
+      process.env.MAX_CHILDREN = "2";
+      process.env.MAX_CONCURRENT_SPAWNS = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      const gate = join(mkdtempSync(join(root, "queue3-")), "gate");
+      process.env.SPAWN_GATE = gate;
+
+      // A holds the only cold-start permit until the gate opens.
+      const a = send("tok-q3-a", "https://q3-a.sentinelone.net").catch(() => null);
+      expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
+
+      // B's creating caller queues, then a second caller joins the same child.
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const b1 = send("tok-q3-b", "https://q3-b.sentinelone.net", ac1.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      const b2 = send("tok-q3-b", "https://q3-b.sentinelone.net", ac2.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      ac1.abort();
+      await b1;
+      // Let the server observe B1's disconnect before B2 leaves.
+      await new Promise((r) => setTimeout(r, 300));
+      // B2 is still connected, so B stays queued and its slot stays charged.
+      const busy = await app.inject({ method: "GET", url: "/health" });
+      expect(busy.json().tenants).toBe(2);
+
+      // The last caller for B leaves: B must leave the queue and free its slot.
+      ac2.abort();
+      await b2;
+      let tenantsAfter = -1;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        tenantsAfter = (await app.inject({ method: "GET", url: "/health" })).json().tenants;
+        if (tenantsAfter === 1) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(tenantsAfter).toBe(1);
+
+      delete process.env.SPAWN_GATE;
+      writeFileSync(gate, "serve");
+      expect((await a)?.status).toBe(200);
+      // C can use the freed slot; B is never spawned.
+      const rc = await send("tok-q3-c", "https://q3-c.sentinelone.net");
+      expect(rc.status).toBe(200);
+      await rc.text();
+      await new Promise((r) => setTimeout(r, 300));
+      expect(pids()).toHaveLength(2);
+    }, 15_000);
+    it("does not evict or spawn for a caller that disconnects while waiting for an evicted child to exit", async () => {
+      process.env.MAX_CHILDREN = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.IGNORE_SIGTERM = "1";
+      process.env.EXIT_DELAY_MS = "0";
+
+      expect((await post("tok-w-a", "https://w-a.sentinelone.net")).statusCode).toBe(200);
+      const [pidA] = pids();
+      evictIdleChildren(Date.now() + 120_000);
+      // A is retiring (ignores SIGTERM) and still holds the only slot.
+      let health = await app.inject({ method: "GET", url: "/health" });
+      expect(health.json().tenants).toBe(1);
+
+      const ac = new AbortController();
+      const b = send("tok-w-b", "https://w-b.sentinelone.net", ac.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 300));
+      ac.abort();
+      await b;
+
+      // Wait past A's SIGKILL and exit.
+      expect(await waitFor(() => !alive(pidA!), 4_500)).toBe(true);
+      await new Promise((r) => setTimeout(r, 300));
+      // B never spawned a child.
+      expect(pids()).toHaveLength(1);
+      health = await app.inject({ method: "GET", url: "/health" });
+      expect(health.json().tenants).toBe(0);
+    }, 10_000);
+  });
+  it("computes cgroup-aware default MAX_CHILDREN", async () => {
+    const { computeDefaultMaxChildren } = await import("../app.js");
+    const MiB = 1024 * 1024;
+    expect(computeDefaultMaxChildren(512 * MiB)).toBe(2);
+    expect(computeDefaultMaxChildren(1024 * MiB)).toBe(4);
+    expect(computeDefaultMaxChildren(2048 * MiB)).toBe(10);
+    expect(computeDefaultMaxChildren(256 * MiB)).toBe(1);
+    expect(computeDefaultMaxChildren(null)).toBe(50);
+    expect(computeDefaultMaxChildren(2 ** 62)).toBe(50);
   });
 });
