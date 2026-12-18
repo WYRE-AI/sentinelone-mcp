@@ -608,6 +608,41 @@ writeFileSync(startupLog, "");
       expect(pids()).toHaveLength(2);
     }, 15_000);
 
+    it("does not spawn a queued child after every caller for that tenant disconnects", async () => {
+      process.env.MAX_CHILDREN = "3";
+      process.env.MAX_CONCURRENT_SPAWNS = "1";
+      process.env.IDLE_EVICT_MS = "60000";
+      process.env.SPAWN_DELAY_MS = "0";
+      const gate = join(mkdtempSync(join(root, "queue2-")), "gate");
+      process.env.SPAWN_GATE = gate;
+
+      const a = send("tok-q2-a", "https://q2-a.sentinelone.net").catch(() => null);
+      expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
+
+      // Two callers for tenant B queue behind A on one shared child.
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const b1 = send("tok-q2-b", "https://q2-b.sentinelone.net", ac1.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      const b2 = send("tok-q2-b", "https://q2-b.sentinelone.net", ac2.signal).catch(() => null);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(pids()).toHaveLength(1);
+      ac1.abort();
+      await b1;
+      ac2.abort();
+      await b2;
+      await new Promise((r) => setTimeout(r, 200));
+
+      delete process.env.SPAWN_GATE;
+      writeFileSync(gate, "serve");
+      expect((await a)?.status).toBe(200);
+      const rc = await send("tok-q2-c", "https://q2-c.sentinelone.net");
+      expect(rc.status).toBe(200);
+      await rc.text();
+      await new Promise((r) => setTimeout(r, 300));
+      // Only A and C were spawned; B never started.
+      expect(pids()).toHaveLength(2);
+    }, 15_000);
     it("does not evict or spawn for a caller that disconnects while waiting for an evicted child to exit", async () => {
       process.env.MAX_CHILDREN = "1";
       process.env.IDLE_EVICT_MS = "60000";

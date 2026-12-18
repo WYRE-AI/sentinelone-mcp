@@ -162,6 +162,12 @@ interface TenantChild {
   booted: boolean;
   /** Active /mcp requests currently using or awaiting this child. */
   inFlight: number;
+  /**
+  * Callers counted in inFlight that disconnected while this child was still
+  * starting. They no longer need the child, so a queued cold start may be
+  * cancelled once every counted caller is gone.
+  */
+  goneWaiters: number;
   /** Resolves once the child is accepting HTTP, rejects if the spawn fails. */
   ready: Promise<void>;
   lastUsed: number;
@@ -488,6 +494,20 @@ async function getOrSpawnChild(
   if (existing) {
     existing.lastUsed = Date.now();
     existing.inFlight++;
+    // Track this joiner's disconnect while the shared child is still
+    // starting, so the queued cold start can be cancelled if every caller
+    // has left. inFlight itself is released by the handler as usual.
+    const joined = existing;
+    let markedGone = false;
+    const onJoinerGone = () => {
+      if (markedGone || joined.booted) return;
+      markedGone = true;
+      joined.goneWaiters++;
+    };
+    if (!joined.booted) {
+      callerSignal?.addEventListener("abort", onJoinerGone, { once: true });
+      if (callerGone?.()) onJoinerGone();
+    }
     // The cached child may still be in its cold start. Wait for that spawn
     // instead of proxying to a port that is not listening yet.
     try {
@@ -495,7 +515,10 @@ async function getOrSpawnChild(
       return existing;
     } catch (err) {
       existing.inFlight = Math.max(0, existing.inFlight - 1);
+      if (markedGone) existing.goneWaiters = Math.max(0, existing.goneWaiters - 1);
       throw err;
+    } finally {
+      callerSignal?.removeEventListener("abort", onJoinerGone);
     }
   }
 
@@ -532,6 +555,7 @@ async function getOrSpawnChild(
     proc: null,
     booted: false,
     inFlight: 1,
+    goneWaiters: 0,
     ready: pending.promise,
     lastUsed: Date.now(),
     credHash,
@@ -561,7 +585,8 @@ async function getOrSpawnChild(
     // Drop a caller that left while queued (or while the victim exited)
     // before starting a child nobody will use. Another caller for the same
     // tenant that joined meanwhile still needs the child.
-    const abandoned = () => !!callerGone?.() && child.inFlight <= 1;
+    const abandoned = () =>
+      !!callerGone?.() && child.inFlight - child.goneWaiters <= 1;
     if (abandoned()) throw new SpawnCancelledError();
     await acquireSpawnSlot(abandoned, callerSignal);
     acquiredSpawnSlot = true;
