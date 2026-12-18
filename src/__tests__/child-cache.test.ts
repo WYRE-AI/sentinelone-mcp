@@ -280,4 +280,55 @@ describe("tenant child cache", () => {
       await new Promise((r) => setTimeout(r, 25));
     }
   });
+
+  it("evicts the least-recently-used idle child when at MAX_CHILDREN", async () => {
+    process.env.MAX_CHILDREN = "2";
+    process.env.IDLE_EVICT_MS = "60000";
+
+    expect((await post("tok-lru-a", "https://lru-a.sentinelone.net")).statusCode).toBe(200);
+    await new Promise((r) => setTimeout(r, 15));
+    expect((await post("tok-lru-b", "https://lru-b.sentinelone.net")).statusCode).toBe(200);
+    expect(pids()).toHaveLength(2);
+
+    // Tenant C should evict Tenant A (LRU idle) and keep Tenant B warm.
+    expect((await post("tok-lru-c", "https://lru-c.sentinelone.net")).statusCode).toBe(200);
+    expect(pids()).toHaveLength(3);
+
+    const health = await app.inject({ method: "GET", url: "/health" });
+    expect(health.json().tenants).toBe(2);
+
+    // Tenant B is still warm (no new spawn).
+    expect((await post("tok-lru-b", "https://lru-b.sentinelone.net")).statusCode).toBe(200);
+    expect(pids()).toHaveLength(3);
+  });
+
+  it("serializes cold spawns when MAX_CONCURRENT_SPAWNS is 1", async () => {
+    process.env.MAX_CHILDREN = "2";
+    process.env.MAX_CONCURRENT_SPAWNS = "1";
+    process.env.SPAWN_DELAY_MS = "150";
+    process.env.IDLE_EVICT_MS = "60000";
+
+    const t0 = Date.now();
+    const [a, b] = await Promise.all([
+      post("tok-ser-a", "https://ser-a.sentinelone.net"),
+      post("tok-ser-b", "https://ser-b.sentinelone.net"),
+    ]);
+    const elapsed = Date.now() - t0;
+    expect(a.statusCode).toBe(200);
+    expect(b.statusCode).toBe(200);
+    expect(pids()).toHaveLength(2);
+    // Serialized 150ms + 150ms spawns take >= 250ms total.
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+  });
+
+  it("computes cgroup-aware default MAX_CHILDREN", async () => {
+    const { computeDefaultMaxChildren } = await import("../app.js");
+    const MiB = 1024 * 1024;
+    expect(computeDefaultMaxChildren(512 * MiB)).toBe(2);
+    expect(computeDefaultMaxChildren(1024 * MiB)).toBe(4);
+    expect(computeDefaultMaxChildren(2048 * MiB)).toBe(10);
+    expect(computeDefaultMaxChildren(256 * MiB)).toBe(1);
+    expect(computeDefaultMaxChildren(null)).toBe(50);
+    expect(computeDefaultMaxChildren(2 ** 62)).toBe(50);
+  });
 });

@@ -28,7 +28,8 @@ The result is a single container that the gateway can talk to like any other ven
 | `PURPLE_MCP_PYTHON` | `/opt/purple-mcp/.venv/bin/python` | Python interpreter from the upstream venv. |
 | `IDLE_EVICT_MS` | `3600000` | Idle tenant timeout (60 min). Longer keeps children warm and avoids repeated cold starts. |
 | `SPAWN_READY_TIMEOUT_MS` | `90000` | How long to wait for a child to start serving HTTP (90s). A still-starting child is kept after the first timeout so the next request can reuse it instead of killing and respawning it; a second timeout cleans it up. |
-| `MAX_CHILDREN` | `50` | Cap on distinct concurrent tenant children. A new-tenant spawn beyond the cap is rejected (`502`) rather than evicting an existing child. |
+| `MAX_CHILDREN` | cgroup-aware (`2` on `0.5Gi`, `4` on `1Gi`, up to `50`) | Cap on distinct concurrent tenant children. Defaults from the container's cgroup memory limit (~140 MiB wrapper reserve + ~180 MiB per child) so small containers do not OOM-thrash; falls back to `50` when unlimited. When at capacity, the least-recently-used idle child is evicted and waited on to exit before spawning the replacement; if all children are starting or serving requests, the new tenant is rejected (`502`). |
+| `MAX_CONCURRENT_SPAWNS` | `1` | Maximum number of `purple-mcp` child cold starts allowed in parallel. Serializing cold starts prevents CPU starvation on small container CPU budgets (e.g. `0.25 vCPU`). |
 | `LOG_LEVEL` | `info` | Fastify log level. Startup refusals and the insecure-dev warning go to stderr and are not filtered by this level. |
 
 Copy [`.env.example`](.env.example). Leave `CONDUIT_S2S_SECRET` empty in that file; put a real value only in an uncommitted `.env` or the process environment.
