@@ -115,6 +115,7 @@ describe("tenant child cache", () => {
   let evictIdleChildren: (now?: number) => void;
   let shutdownChildren: (signal: string) => void;
   let queuedColdStartCount: () => number;
+  let coldStartCallerRecordCount: () => number;
   let queuedColdStartCallerCount: () => number;
 
   beforeAll(async () => {
@@ -122,6 +123,7 @@ describe("tenant child cache", () => {
     evictIdleChildren = mod.evictIdleChildren;
     shutdownChildren = mod.shutdownChildren;
     queuedColdStartCount = mod.queuedColdStartCount;
+    coldStartCallerRecordCount = mod.coldStartCallerRecordCount;
     queuedColdStartCallerCount = mod.queuedColdStartCallerCount;
     app = mod.buildApp({ logger: false, s2sSecret: "" });
     await app.ready();
@@ -238,8 +240,10 @@ writeFileSync(startupLog, "");
     expect(second.json().error.code).toBe(-32002);
     expect(second.json().error.message).toContain(message);
     expect(pids()).toHaveLength(1);
-    const health = await app.inject({ method: "GET", url: "/health" });
-    expect(health.json().tenants).toBe(0);
+    expect(await waitFor(async () => {
+      const health = await app.inject({ method: "GET", url: "/health" });
+      return health.json().tenants === 0;
+    }, 1_000)).toBe(true);
   });
 
   it.each([undefined, "", "  ", "nope", "0", "-1", "1.5", "Infinity"])(
@@ -254,18 +258,22 @@ writeFileSync(startupLog, "");
     },
   );
 
-  it("counts an in-flight spawn toward MAX_CHILDREN", async () => {
-    const [a, b] = await Promise.all([
-      post("tok-a", "https://a.sentinelone.net"),
-      post("tok-b", "https://b.sentinelone.net"),
-    ]);
-    const statuses = [a.statusCode, b.statusCode].sort((x, y) => x - y);
-    expect(statuses).toEqual([200, 502]);
-    const failed = a.statusCode === 502 ? a : b;
-    expect(failed.json().error.code).toBe(-32002);
-    expect(failed.json().error.message).toContain("capacity limit");
-    expect(pids()).toHaveLength(1);
-  });
+  it("counts a still-starting child toward MAX_CHILDREN through the bounded wait", async () => {
+    process.env.MAX_CONCURRENT_SPAWNS = "2";
+    const gate = join(mkdtempSync(join(root, "busy-")), "gate");
+    process.env.SPAWN_GATE = gate;
+    const a = post("tok-a", "https://a.sentinelone.net");
+    try {
+      expect(await waitFor(() => pids().length === 1, 1_000)).toBe(true);
+      const failed = await post("tok-b", "https://b.sentinelone.net");
+      expect(failed.statusCode).toBe(502);
+      expect(failed.json().error.message).toContain("capacity limit");
+      expect(pids()).toHaveLength(1);
+    } finally {
+      writeFileSync(gate, "serve");
+    }
+    expect((await a).statusCode).toBe(200);
+  }, 8_000);
 
   it("gives every waiter the spawn failure instead of a connection error", async () => {
     process.env.SPAWN_MODE = "fail";
@@ -795,55 +803,150 @@ writeFileSync(startupLog, "");
       }
     });
 
-    it("checks the monotonic deadline after port allocation and before spawn", async () => {
+    it("preserves the warm victim when the deadline passes during port allocation", async () => {
+      expect((await post("warm", "https://port.sentinelone.net")).statusCode).toBe(200);
+      const [pid] = pids();
       const now = performance.now.bind(performance);
       const clock = vi.spyOn(performance, "now");
       const close = Server.prototype.close;
-      const portClose = vi.spyOn(Server.prototype, "close").mockImplementationOnce(function (cb) {
+      const portClose = vi.spyOn(Server.prototype, "close").mockImplementationOnce(function (this: Server, cb) {
         clock.mockImplementation(() => now() + 30_000);
         return close.call(this, cb);
       });
       try {
         await expectRetryable(await send("port", "https://port.sentinelone.net"));
         expect(portClose).toHaveBeenCalled();
-        expect(await tenants()).toBe(0);
-        expect(pids()).toHaveLength(0);
+        expect(await tenants()).toBe(1);
+        expect(alive(pid!)).toBe(true);
+        expect(pids()).toHaveLength(1);
       } finally {
         portClose.mockRestore();
         clock.mockRestore();
       }
     });
 
-    it.each(["idle sweep", "capacity eviction"])(
-      "releases an abandoned permit during %s while the victim remains counted",
-      async (mode) => {
-        process.env.IGNORE_SIGTERM = "1";
-        const url = "https://abandon.sentinelone.net";
-        expect((await post("a", url)).statusCode).toBe(200);
-        delete process.env.IGNORE_SIGTERM;
-        const [pid] = pids();
-        if (mode === "idle sweep") evictIdleChildren(Date.now() + 1_000);
-        const ac = new AbortController();
-        const received = new Promise<void>((resolve) => {
-          app.server.once("request", (req) => req.once("end", () => resolve()));
-        });
-        const b = send("b", url, ac.signal).catch(() => null);
-        await received;
-        const c = send("c", url);
+    it("releases an abandoned permit during an unrelated idle eviction", async () => {
+      process.env.IGNORE_SIGTERM = "1";
+      const url = "https://abandon.sentinelone.net";
+      expect((await post("a", url)).statusCode).toBe(200);
+      delete process.env.IGNORE_SIGTERM;
+      const [pid] = pids();
+      evictIdleChildren(Date.now() + 1_000);
+      const ac = new AbortController();
+      const received = new Promise<void>((resolve) => {
+        app.server.once("request", (req) => req.once("end", () => resolve()));
+      });
+      const b = send("b", url, ac.signal).catch(() => null);
+      await received;
+      const c = send("c", url);
+      expect(await waitFor(() => queuedColdStartCount() === 1, 1_000)).toBe(true);
+      // Give C room alongside A, but no extra spawn permit.
+      process.env.MAX_CHILDREN = "2";
+      ac.abort();
+      await b;
+      expect(await waitFor(() => pids().length === 2, 1_000)).toBe(true);
+      expect(alive(pid!)).toBe(true);
+      expect(await tenants()).toBe(2);
+      expect((await c).status).toBe(200);
+      expect(await waitFor(() => !alive(pid!), 3_000)).toBe(true);
+      expect(await tenants()).toBe(1);
+    }, 8_000);
+
+    it("releases aborted caller records while serving the remaining queued caller", async () => {
+      process.env.MAX_CHILDREN = "2";
+      const gate = gateFile("records-");
+      process.env.SPAWN_GATE = gate;
+      const url = "https://records.sentinelone.net";
+      const a = send("a", url);
+      expect(await waitFor(() => pids().length === 1, 2_000)).toBe(true);
+      const remaining = send("b", url);
+      try {
+        expect(await waitFor(() => queuedColdStartCallerCount() === 1, 1_000)).toBe(true);
+        for (let i = 0; i < 3; i++) {
+          const ac = new AbortController();
+          const extra = send("b", url, ac.signal).catch(() => null);
+          expect(await waitFor(() => queuedColdStartCallerCount() === 2, 1_000)).toBe(true);
+          ac.abort();
+          await extra;
+          expect(await waitFor(() => coldStartCallerRecordCount() === 1, 1_000)).toBe(true);
+        }
+      } finally {
+        writeFileSync(gate, "serve");
+      }
+      expect((await a).status).toBe(200);
+      expect((await remaining).status).toBe(200);
+      expect(pids()).toHaveLength(2);
+    });
+
+    it("excludes permit holders from queued callers and wakes admission on cached exit", async () => {
+      process.env.MAX_CONCURRENT_SPAWNS = "2";
+      process.env.SPAWN_GATE = gateFile("exit-");
+      const url = "https://cached-exit.sentinelone.net";
+      const a = send("a", url);
+      expect(await waitFor(() => pids().length === 1, 2_000)).toBe(true);
+      delete process.env.SPAWN_GATE;
+      process.env.SPAWN_QUEUE_TIMEOUT_MS = "1500";
+      const b = send("b", url);
+      try {
+        expect(await waitFor(() => coldStartCallerRecordCount() === 1, 1_000)).toBe(true);
+        expect(queuedColdStartCallerCount()).toBe(0);
+      } finally {
+        process.kill(Number(pids()[0]), "SIGKILL");
+      }
+      expect((await b).status).toBe(200);
+      expect((await a).status).toBe(502);
+      expect(pids()).toHaveLength(2);
+    });
+
+    it("caches the replacement when the last caller aborts after SIGTERM", async () => {
+      process.env.EXIT_DELAY_MS = "600";
+      const url = "https://replace.sentinelone.net";
+      expect((await post("a", url)).statusCode).toBe(200);
+      delete process.env.EXIT_DELAY_MS;
+      const [pid] = pids();
+      const ac = new AbortController();
+      const b = send("b", url, ac.signal).catch(() => null);
+      // The placeholder and retiring victim are both charged during the exit gap.
+      expect(await waitFor(async () => (await tenants()) === 2, 1_000)).toBe(true);
+      ac.abort();
+      await b;
+      expect(await waitFor(() => coldStartCallerRecordCount() === 0, 400)).toBe(true);
+      expect(alive(pid!)).toBe(true);
+      expect(await waitFor(() => pids().length === 2, 2_000)).toBe(true);
+      expect(alive(pid!)).toBe(false);
+      expect((await send("b", url)).status).toBe(200);
+      expect(pids()).toHaveLength(2);
+      expect(await tenants()).toBe(1);
+    });
+
+    it("charges a failed retained child until exit when SIGKILL is undelivered", async () => {
+      process.env.SPAWN_GATE = gateFile("failed-");
+      process.env.SPAWN_READY_TIMEOUT_MS = "500";
+      const url = "https://failed.sentinelone.net";
+      expect((await send("a", url)).status).toBe(502);
+      const [pid] = pids();
+      delete process.env.SPAWN_GATE;
+      process.env.SPAWN_READY_TIMEOUT_MS = "5000";
+      const kill = ChildProcess.prototype.kill;
+      const signals = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+        if (String(this.pid) === pid && signal === "SIGKILL") return false;
+        return kill.call(this, signal);
+      });
+      const b = send("b", url);
+      try {
         expect(await waitFor(() => queuedColdStartCount() === 1, 1_000)).toBe(true);
-        // Give C room alongside A, but no extra spawn permit.
-        process.env.MAX_CHILDREN = "2";
-        ac.abort();
-        await b;
-        expect(await waitFor(() => pids().length === 2, 1_000)).toBe(true);
+        expect(await waitFor(() => signals.mock.calls.some(([s]) => s === "SIGKILL"), 2_000)).toBe(true);
         expect(alive(pid!)).toBe(true);
-        expect(await tenants()).toBe(2);
-        expect((await c).status).toBe(200);
-        expect(await waitFor(() => !alive(pid!), 3_000)).toBe(true);
         expect(await tenants()).toBe(1);
-      },
-      8_000,
-    );
+        expect(coldStartCallerRecordCount()).toBe(1);
+        expect(pids()).toHaveLength(1);
+      } finally {
+        signals.mockRestore();
+        if (alive(pid!)) process.kill(Number(pid), "SIGKILL");
+      }
+      expect((await b).status).toBe(200);
+      expect(pids()).toHaveLength(2);
+    });
 
     it("returns 503 when the deadline passes during a failed SIGKILL wait", async () => {
       process.env.IGNORE_SIGTERM = "1";
@@ -853,7 +956,7 @@ writeFileSync(startupLog, "");
       const now = performance.now.bind(performance);
       const clock = vi.spyOn(performance, "now");
       const kill = ChildProcess.prototype.kill;
-      const signals = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (signal) {
+      const signals = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
         if (String(this.pid) === pid && signal === "SIGKILL") {
           clock.mockImplementation(() => now() + 30_000);
           return false;

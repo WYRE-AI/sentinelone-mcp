@@ -175,7 +175,7 @@ interface TenantChild {
 
 const children = new Map<string, TenantChild>();
 /**
- * Evicted children that have been signalled but whose exit is not yet
+ * Evicted or failed children that have been signalled but whose exit is not yet
  * observed. They keep counting toward MAX_CHILDREN (they still hold memory)
  * until their 'exit' event fires.
  */
@@ -260,7 +260,9 @@ async function waitForReady(
 
 /** Drop the cache entry only when it still points at this child. */
 function forgetChild(credHash: string, child: TenantChild): void {
-  if (children.get(credHash) === child) children.delete(credHash);
+  if (children.get(credHash) !== child) return;
+  children.delete(credHash);
+  notifySlotChange();
 }
 
 /**
@@ -320,10 +322,22 @@ async function terminateAndWait(child: TenantChild, graceMs = 2_000): Promise<bo
 /** Keep a retiring child charged against the cap until it has exited. */
 function watchRetiringExit(child: TenantChild): void {
   const proc = child.proc;
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null || retiring.has(child)) return;
   retiring.add(child);
-  proc.once("exit", () => retiring.delete(child));
-  if (proc.exitCode !== null || proc.signalCode !== null) retiring.delete(child);
+  proc.once("exit", () => {
+    retiring.delete(child);
+    notifySlotChange();
+  });
+}
+
+/** A failed spawn without a PID never emits exit. A live process still costs a slot. */
+function discardFailedChild(child: TenantChild): void {
+  forgetChild(child.credHash, child);
+  if (retiring.has(child)) return;
+  watchRetiringExit(child);
+  if (!retiring.has(child)) return;
+  signalChild(child, "SIGKILL");
+  if (retiring.has(child)) keepKillingUntilExit(child);
 }
 
 /**
@@ -357,27 +371,38 @@ function keepKillingUntilExit(child: TenantChild): void {
   timer.unref();
 }
 
-/** Bounded wait for evicted children whose exit is not yet observed. */
 const RETIRING_WAIT_MS = 3_000;
+const slotWaiters = new Set<() => void>();
 
-/** Wake on exit, timeout, or abandonment of the admitting start. */
+function notifySlotChange(): void {
+  for (const done of slotWaiters) done();
+  slotWaiters.clear();
+}
+
+/** Both cached and retiring exits notify the registry, including newly retired children. */
 function waitForAnyRetiringExit(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const procs = [...retiring].map((c) => c.proc).filter((p): p is ChildProcess => !!p);
     const done = () => {
       clearTimeout(timer);
+      slotWaiters.delete(done);
       signal.removeEventListener("abort", done);
-      for (const p of procs) p.off("exit", done);
       resolve();
     };
     const timer = setTimeout(done, ms);
     timer.unref();
-    for (const p of procs) p.once("exit", done);
+    slotWaiters.add(done);
     signal.addEventListener("abort", done);
-    if (signal.aborted || procs.length === 0 || procs.some((p) => p.exitCode !== null || p.signalCode !== null)) {
-      done();
-    }
+    if (signal.aborted) done();
   });
+}
+
+/** Only check eligibility before allocating a port. Choose the LRU victim after reservation. */
+function canEvictIdleChild(): boolean {
+  if (retiring.size) return false;
+  for (const child of children.values()) {
+    if (child.booted && child.inFlight === 0) return true;
+  }
+  return false;
 }
 
 function findLruIdleChild(): TenantChild | null {
@@ -411,6 +436,7 @@ function deferredReady(): {
 const monotonicNow = () => performance.now();
 
 interface StartCaller {
+  start: ColdStart;
   deadline: number;
   budgetMs: number;
   gone: () => boolean;
@@ -432,16 +458,19 @@ interface StartCaller {
  *    (-32005, Retry-After: 5). Joining a tenant consumes no extra queue entry.
  * 2. Each caller has one monotonic deadline. Sweep before admission, handoff,
  *    eviction, port allocation, synchronous spawn and every pre-launch error.
- *    Expired callers get that same 503, never 502, and cause no eviction or spawn.
+ *    Expired callers get that same 503. Once a victim is signalled, its
+ *    replacement continues even if all callers leave.
  * 3. LRU and idle sweeps skip !booted || inFlight > 0. Handoff guards inFlight
  *    across await existing.ready, counting only live, unfinished callers before
  *    dropping the guard. /mcp releases each request's count exactly once.
  * 4. occupiedSlots() = children.size + retiring.size. Recheck children.has
  *    before reserving, remove only via identity-checked forgetChild, and move
- *    victims synchronously to retiring until observed exit.
+ *    victims and failed children synchronously to retiring. Every live child
+ *    process counts in children or retiring until its exit is observed.
  * 5. admitColdStart increments activeStarts and releases once in finally,
  *    unless the retained child's follow-up waiter takes over that decrement
  *    in its own finally.
+ * 6. start.callers holds only callers still waiting, bounded by live waiters.
  */
 interface ColdStart {
   credHash: string;
@@ -450,7 +479,7 @@ interface ColdStart {
   callers: Set<StartCaller>;
   state: "queued" | "admitting" | "launched" | "settled";
   abandon: AbortController;
-  abandonCleanup?: () => void;
+  victimSignalled: boolean;
 }
 
 const coldStartQueue: ColdStart[] = [];
@@ -515,7 +544,15 @@ function liveCallers(start: ColdStart): StartCaller[] {
   return [...start.callers].filter((c) => !c.done && !c.gone());
 }
 
+function hasLiveCaller(start: ColdStart): boolean {
+  for (const caller of start.callers) {
+    if (!caller.done && !caller.gone()) return true;
+  }
+  return false;
+}
+
 function finishCaller(caller: StartCaller): void {
+  caller.start.callers.delete(caller);
   caller.done = true;
   if (caller.timer) clearTimeout(caller.timer);
   if (caller.signal && caller.onAbort) caller.signal.removeEventListener("abort", caller.onAbort);
@@ -528,7 +565,7 @@ function forgetStart(start: ColdStart): void {
 function settleResolved(start: ColdStart, child: TenantChild): void {
   start.state = "settled";
   forgetStart(start);
-  for (const caller of start.callers) {
+  for (const caller of [...start.callers]) {
     if (caller.done) continue;
     if (caller.gone()) {
       finishCaller(caller);
@@ -539,29 +576,29 @@ function settleResolved(start: ColdStart, child: TenantChild): void {
     child.inFlight++;
     caller.resolve(child);
   }
+  start.callers.clear();
 }
 
 function settleRejected(start: ColdStart, err: unknown): void {
   start.state = "settled";
   forgetStart(start);
-  for (const caller of start.callers) {
+  for (const caller of [...start.callers]) {
     if (caller.done) continue;
     finishCaller(caller);
     caller.reject(err);
   }
+  start.callers.clear();
 }
 
 /** A waiting caller left or ran out of budget. Drop the start if nobody needs it. */
 function callerStoppedWaiting(start: ColdStart): void {
-  if (liveCallers(start).length > 0) return;
+  if (hasLiveCaller(start)) return;
   if (start.state === "queued") {
     const i = coldStartQueue.indexOf(start);
     if (i >= 0) coldStartQueue.splice(i, 1);
     settleRejected(start, new SpawnCancelledError());
-  } else if (start.state === "admitting") {
+  } else if (start.state === "admitting" && !start.victimSignalled) {
     forgetStart(start);
-    start.abandonCleanup?.();
-    start.abandonCleanup = undefined;
     start.abandon.abort();
   }
 }
@@ -574,6 +611,7 @@ function addCaller(
   return new Promise<TenantChild>((resolve, reject) => {
     const budget = spawnQueueTimeoutMs();
     const caller: StartCaller = {
+      start,
       deadline: monotonicNow() + budget,
       budgetMs: budget,
       gone: () => !!callerGone?.() || !!signal?.aborted,
@@ -612,19 +650,19 @@ function pumpColdStarts(): void {
 }
 
 async function waitForRetiringOrDeadline(start: ColdStart, retireDeadline: number): Promise<void> {
-  while (retiring.size && !start.abandon.signal.aborted) {
+  while (occupiedSlots() >= maxChildren() && !start.abandon.signal.aborted && !shuttingDown) {
+    if (canEvictIdleChild()) return;
     let latest = 0;
     for (const caller of liveCallers(start)) latest = Math.max(latest, caller.deadline);
     const ms = Math.min(retireDeadline, latest) - monotonicNow();
     if (ms <= 0) return;
     await waitForAnyRetiringExit(ms, start.abandon.signal);
-    if (occupiedSlots() < maxChildren()) return;
   }
 }
 
 async function handoffToExisting(start: ColdStart, existing: TenantChild): Promise<void> {
   expireOverdueCallers(start);
-  if (!liveCallers(start).length) {
+  if (!hasLiveCaller(start)) {
     settleRejected(start, new SpawnCancelledError());
     return;
   }
@@ -667,11 +705,7 @@ async function admitColdStart(start: ColdStart): Promise<void> {
 
   function cancelled(): boolean {
     expireOverdueCallers(start);
-    if (liveCallers(start).length) return false;
-    if (starting && start.state !== "launched") {
-      start.abandonCleanup?.();
-      start.abandonCleanup = undefined;
-    }
+    if (hasLiveCaller(start)) return false;
     settleRejected(start, new SpawnCancelledError());
     return true;
   }
@@ -681,24 +715,20 @@ async function admitColdStart(start: ColdStart): Promise<void> {
     const existing = children.get(credHash);
     if (existing) return await handoffToExisting(start, existing);
 
-    if (retiring.size && occupiedSlots() >= max) {
+    if (occupiedSlots() >= max && !canEvictIdleChild()) {
       await waitForRetiringOrDeadline(start, monotonicNow() + RETIRING_WAIT_MS);
       if (cancelled()) return;
     }
 
-    // Recheck after waiting and reserve synchronously. Never overwrite a child.
+    const capacityError = () => new Error(
+      "Tenant capacity limit reached (" + max + " concurrent SentinelOne tenants); try again shortly",
+    );
     if (children.has(credHash)) return await handoffToExisting(start, children.get(credHash)!);
-    let victim: TenantChild | null = null;
-    if (occupiedSlots() >= max) {
-      victim = retiring.size ? null : findLruIdleChild();
-      if (cancelled()) return;
-      if (!victim) {
-        throw new Error(
-          "Tenant capacity limit reached (" + max + " concurrent SentinelOne tenants); try again shortly",
-        );
-      }
-    }
+    if (occupiedSlots() >= max && !canEvictIdleChild()) throw capacityError();
 
+    if (shuttingDown) throw new Error("sentinelone-mcp is shutting down");
+
+    // Reserve synchronously so other admissions see this slot during port allocation.
     pending = deferredReady();
     starting = {
       port: 0,
@@ -710,39 +740,39 @@ async function admitColdStart(start: ColdStart): Promise<void> {
       credHash,
     };
     children.set(credHash, starting);
-    start.abandonCleanup = () => {
-      forgetChild(credHash, starting!);
-      pending!.reject(new SpawnCancelledError());
-    };
-    if (victim) {
-      if (cancelled()) return;
+
+    const port = await untilAbandoned(allocatePort(), start.abandon.signal);
+    starting.port = port;
+    if (shuttingDown) throw new Error("sentinelone-mcp is shutting down");
+    expireOverdueCallers(start);
+    if (!hasLiveCaller(start)) throw new SpawnCancelledError();
+
+    // The placeholder already counts. Moving the victim to retiring frees
+    // no capacity until exit, so only the reservation may exceed the cap.
+    if (occupiedSlots() > max) {
+      const victim = retiring.size ? null : findLruIdleChild();
+      if (!victim) throw capacityError();
+      expireOverdueCallers(start);
+      if (!hasLiveCaller(start)) throw new SpawnCancelledError();
+      start.victimSignalled = true;
       process.stderr.write(
         "[s1:" + victim.credHash + "] evicting LRU idle child to make room for " + credHash + "\n",
       );
       forgetChild(victim.credHash, victim);
       watchRetiringExit(victim);
-      const termination = terminateAndWait(victim);
-      void termination.then((exited) => {
-        if (!exited && retiring.has(victim)) keepKillingUntilExit(victim);
-      });
-      if (!(await untilAbandoned(termination, start.abandon.signal))) {
-        if (cancelled()) return;
+      if (!(await terminateAndWait(victim))) {
+        if (retiring.has(victim)) keepKillingUntilExit(victim);
         throw new Error(
           "Tenant capacity limit reached (" + max + " concurrent SentinelOne tenants): evicted child has not exited; try again shortly",
         );
       }
     }
 
-    if (cancelled()) return;
+    expireOverdueCallers(start);
+    if (!start.victimSignalled && !hasLiveCaller(start)) throw new SpawnCancelledError();
     if (shuttingDown) throw new Error("sentinelone-mcp is shutting down");
-    const port = await untilAbandoned(allocatePort(), start.abandon.signal);
-    if (shuttingDown) throw new Error("sentinelone-mcp is shutting down");
-    if (cancelled()) return;
-
-    start.abandonCleanup = undefined;
     start.state = "launched";
     forgetStart(start);
-    starting.port = port;
     let waitUntilReady!: () => Promise<void>;
     try {
       waitUntilReady = spawnChildProcess(starting, start.token, start.baseUrl);
@@ -766,10 +796,7 @@ async function admitColdStart(start: ColdStart): Promise<void> {
         void waitUntilReady()
           .then(followUp.resolve, (followUpError) => {
             followUp.reject(followUpError);
-            if (!signalChild(kept, "SIGKILL")) {
-              process.stderr.write("[s1:" + credHash + "] failed to kill child after spawn error\n");
-            }
-            forgetChild(credHash, kept);
+            discardFailedChild(kept);
           })
           .finally(() => {
             activeStarts--;
@@ -777,21 +804,14 @@ async function admitColdStart(start: ColdStart): Promise<void> {
           });
         return;
       }
-      pending.reject(err);
       throw err;
     }
     pending.resolve();
     settleResolved(start, starting);
   } catch (err) {
     if (starting) {
-      if (!signalChild(starting, "SIGKILL")) {
-        process.stderr.write("[s1:" + credHash + "] failed to kill child after spawn error\n");
-      }
-      forgetChild(credHash, starting);
-      if (start.state !== "launched" && start.abandonCleanup) {
-        pending?.reject(err);
-        start.abandonCleanup = undefined;
-      }
+      discardFailedChild(starting);
+      pending?.reject(err);
     }
     if (start.state !== "launched") expireOverdueCallers(start);
     settleRejected(start, err);
@@ -844,6 +864,7 @@ async function getOrSpawnChild(
     callers: new Set(),
     state: "queued",
     abandon: new AbortController(),
+    victimSignalled: false,
   };
   queuedStarts.set(credHash, start);
   coldStartQueue.push(start);
@@ -857,6 +878,14 @@ export function queuedColdStartCount(): number {
   return coldStartQueue.length;
 }
 
+/** Caller records held by queued and admitting starts (tests/diagnostics). */
+export function coldStartCallerRecordCount(): number {
+  let count = 0;
+  for (const start of queuedStarts.values()) count += start.callers.size;
+  return count;
+}
+
+/** Live callers across starts still in the queue, excluding starts holding a permit. */
 export function queuedColdStartCallerCount(): number {
   return coldStartQueue.reduce((count, start) => count + liveCallers(start).length, 0);
 }
@@ -936,7 +965,7 @@ function spawnChildProcess(
   proc.on("error", (err) => {
     spawnError = err;
     process.stderr.write(`[s1:${credHash}] purple-mcp failed to spawn: ${err}\n`);
-    forgetChild(credHash, child);
+    discardFailedChild(child);
   });
 
   proc.on("exit", (code, signal) => {
@@ -1285,6 +1314,7 @@ export async function startHttpServer(opts: { logger?: false } = {}): Promise<Fa
 
 export function shutdownChildren(signal: string): void {
   shuttingDown = true;
+  notifySlotChange();
   process.stderr.write(`[s1] received ${signal}, shutting down\n`);
   for (const child of [...children.values(), ...retiring]) {
     if (!child.proc) continue;
