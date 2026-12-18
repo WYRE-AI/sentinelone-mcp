@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Enforce each caller's monotonic queue budget through port allocation until process launch. Expired callers get retryable `503` even when admission fails.
+- Release the spawn permit immediately when the last caller leaves during eviction. Retiring children still count until exit.
+- Protect children from eviction during readiness handoff and exclude disconnected callers from the in-flight count.
+
 - Memory and CPU saturation on small containers (0.25 vCPU / 0.5Gi), including `purple-mcp` child startups that missed the 90 s ready timeout (WYREAI-2285).
 
 ### Changed
@@ -16,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - At capacity, the least-recently-used idle child (no in-flight requests) is evicted to make room for a new tenant, and the replacement is spawned only after the evicted child has exited. Evicted children count toward the cap until their exit is observed; if they do not exit within 3 s, or every child is starting or busy, the new tenant is rejected with `502` (`-32002`). Idle eviction skips children with in-flight requests.
 
 ### Added
+
+- `MAX_PENDING_COLD_STARTS` (default `MAX_CHILDREN + 8`) bounds queued tenants. Excess tenants get retryable `503` while callers can still join queued starts.
 
 - `MAX_CONCURRENT_SPAWNS` (default `1`) limits parallel `purple-mcp` cold starts. The slot is held until a child is ready, exits, or is killed, including a child kept after its first ready timeout.
 - `UPSTREAM_TIMEOUT_MS` (default `120000`) bounds each proxied request to a child. A timeout before response headers returns `504` (JSON-RPC `-32004`). The upstream fetch is aborted and the child released when the caller disconnects.
