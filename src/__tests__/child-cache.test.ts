@@ -3,10 +3,16 @@ import { ChildProcess } from "node:child_process";
 import { Server } from "node:net";
 import { hashCreds } from "../tenant-key.js";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, readdir: vi.fn(fs.readdir) };
+});
 
 // Env is read when a child is spawned or evicted, not at import, so this file
 // can load alongside the other route tests.
@@ -225,6 +231,31 @@ writeFileSync(startupLog, "");
 
     const health = await app.inject({ method: "GET", url: "/health" });
     expect(health.json().tenants).toBe(1);
+  });
+
+  it.runIf(process.platform === "linux")("keeps a warm child when procfs is unreadable", async () => {
+    const request = () => post("warm", "https://procfs.sentinelone.net");
+    expect((await request()).statusCode).toBe(200);
+    const [pid] = pids();
+    vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error("access denied"), { code: "EACCES" }));
+    const response = await request();
+    expect(readdir).toHaveBeenLastCalledWith(`/proc/${pid}/fd`);
+    expect(response.statusCode).toBe(502);
+    expect(response.json().error).toMatchObject({ code: -32002, message: expect.stringContaining("EACCES") });
+    expect((await request()).statusCode).toBe(200);
+    expect(pids()).toEqual([pid]);
+    expect(alive(pid!)).toBe(true);
+  });
+
+  it.runIf(process.platform === "linux")("discards a warm child that no longer owns the listener", async () => {
+    const request = () => post("warm", "https://mismatch.sentinelone.net");
+    expect((await request()).statusCode).toBe(200);
+    const [pid] = pids();
+    vi.mocked(readdir).mockResolvedValueOnce([]);
+    const response = await request();
+    expect(response.statusCode).toBe(502);
+    expect(response.json().error).toMatchObject({ code: -32002, message: expect.stringContaining("ownership") });
+    expect(await waitFor(() => !alive(pid!), 1_000)).toBe(true);
   });
 
   it.runIf(process.platform === "linux")("rejects readiness from a foreign loopback listener", async () => {
@@ -951,7 +982,7 @@ writeFileSync(startupLog, "");
       }
     });
 
-    it("expires the caller during post-eviction port allocation but caches the replacement", async () => {
+    it("cancels the replacement when the last caller expires during port allocation", async () => {
       expect((await post("warm", "https://port.sentinelone.net")).statusCode).toBe(200);
       const [pid] = pids();
       const now = performance.now.bind(performance);
@@ -965,6 +996,8 @@ writeFileSync(startupLog, "");
         await expectRetryable(await send("port", "https://port.sentinelone.net"));
         expect(portClose).toHaveBeenCalled();
         expect(alive(pid!)).toBe(false);
+        expect(await tenants()).toBe(0);
+        expect(pids()).toEqual([pid]);
         expect((await post("port", "https://port.sentinelone.net")).statusCode).toBe(200);
         expect(pids()).toHaveLength(2);
         expect(await tenants()).toBe(1);
@@ -1047,7 +1080,7 @@ writeFileSync(startupLog, "");
       expect(pids()).toHaveLength(2);
     });
 
-    it("caches the replacement when the last caller aborts after SIGTERM", async () => {
+    it("skips the replacement when the last caller aborts after SIGTERM", async () => {
       process.env.EXIT_DELAY_MS = "600";
       const url = "https://replace.sentinelone.net";
       expect((await post("a", url)).statusCode).toBe(200);
@@ -1060,8 +1093,9 @@ writeFileSync(startupLog, "");
       await b;
       expect(await waitFor(() => coldStartCallerRecordCount() === 0, 400)).toBe(true);
       expect(alive(pid!)).toBe(true);
-      expect(await waitFor(() => pids().length === 2, 2_000)).toBe(true);
+      expect(await waitFor(async () => (await tenants()) === 0, 2_000)).toBe(true);
       expect(alive(pid!)).toBe(false);
+      expect(pids()).toEqual([pid]);
       expect((await send("b", url)).status).toBe(200);
       expect(pids()).toHaveLength(2);
       expect(await tenants()).toBe(1);

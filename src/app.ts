@@ -233,6 +233,21 @@ const ipv4Loopback = littleEndian ? "0100007F" : "7F000001";
 const mappedLoopback = (littleEndian ? "0000000000000000FFFF0000" : "00000000000000000000FFFF") + ipv4Loopback;
 const ipv6Loopback = littleEndian ? "00000000000000000000000001000000" : "00000000000000000000000000000001";
 
+class ListenerOwnershipError extends Error {}
+
+function procfsError(cause: unknown): Error {
+  const code = (cause as NodeJS.ErrnoException)?.code ?? "unknown";
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return new Error(`procfs read failed (${code}): ${message}`, { cause });
+}
+
+// A process, thread or descriptor can disappear between listing and reading.
+function missingProcEntry(err: unknown): null {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  if (code === "ENOENT" || code === "ESRCH") return null;
+  throw procfsError(err);
+}
+
 // Linux reports addresses as native-endian 32-bit words. The upstream URL
 // uses IPv4, so an unrelated ::1 listener cannot vouch for 127.0.0.1.
 async function listenerOwnedBy(port: number, pid: number, host: "127.0.0.1" | "::1"): Promise<boolean> {
@@ -251,7 +266,7 @@ async function listenerOwnedBy(port: number, pid: number, host: "127.0.0.1" | ":
     } catch (err) {
       // IPv6 may be disabled in the container.
       if (name === "tcp6" && (err as NodeJS.ErrnoException).code === "ENOENT") return "";
-      throw err;
+      throw procfsError(err);
     }
   }));
   const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
@@ -271,16 +286,16 @@ async function listenerOwnedBy(port: number, pid: number, host: "127.0.0.1" | ":
   const processes = new Set([String(pid)]);
   for (const owner of processes) {
     const base = `/proc/${owner}`;
-    const fds = await readdir(base + "/fd").catch(() => []);
+    const fds = await readdir(base + "/fd").catch(missingProcEntry) ?? [];
     const targets = await Promise.all(fds.map((fd) =>
-      readlink(`${base}/fd/${fd}`).catch(() => null),
+      readlink(`${base}/fd/${fd}`).catch(missingProcEntry),
     ));
     if (targets.includes(socket)) return true;
 
     // An interpreter launcher can delegate the listener to a subprocess.
-    const threads = await readdir(base + "/task").catch(() => []);
+    const threads = await readdir(base + "/task").catch(missingProcEntry) ?? [];
     for (const tid of threads) {
-      const ids = await readFile(`${base}/task/${tid}/children`, "utf8").catch(() => "");
+      const ids = await readFile(`${base}/task/${tid}/children`, "utf8").catch(missingProcEntry) ?? "";
       for (const id of ids.match(/\d+/g) ?? []) processes.add(id);
     }
   }
@@ -296,7 +311,7 @@ async function verifyListener(child: TenantChild): Promise<void> {
     proc.signalCode !== null ||
     children.get(child.credHash) !== child
   ) {
-    throw new Error(`Cannot verify purple-mcp listener ownership on port ${child.port} for PID ${proc?.pid}`);
+    throw new ListenerOwnershipError(`Cannot verify purple-mcp listener ownership on port ${child.port} for PID ${proc?.pid}`);
   }
 }
 
@@ -547,8 +562,8 @@ interface StartCaller {
  * - MAX_PENDING_COLD_STARTS bounds queued tenants. MAX_QUEUED_CALLERS_PER_TENANT
  *   bounds live callers per queued or admitting tenant. Remove finished records.
  * - Monotonic deadlines apply through launch. Expired callers get retryable
- *   503 (-32005, Retry-After: 5). Once signalled, replace the victim even if
- *   every caller leaves.
+ *   503 (-32005, Retry-After: 5). A signalled eviction runs to completion,
+ *   but launch still requires a live caller after port allocation.
  */
 interface ColdStart {
   credHash: string;
@@ -827,7 +842,7 @@ async function admitColdStart(start: ColdStart): Promise<void> {
     starting.port = await allocatePort();
     if (shuttingDown) throw new Error("sentinelone-mcp is shutting down");
     expireOverdueCallers(start);
-    if (!start.victimSignalled && !hasLiveCaller(start)) throw new SpawnCancelledError();
+    if (!hasLiveCaller(start)) throw new SpawnCancelledError();
     const waitUntilReady = spawnChildProcess(starting, start.token, start.baseUrl);
     start.state = "launched";
     forgetStart(start);
@@ -1292,7 +1307,7 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
       await verifyListener(child);
     } catch (err) {
       clearTimeout(deadline);
-      discardFailedChild(child);
+      if (err instanceof ListenerOwnershipError) discardFailedChild(child);
       releaseChild();
       return failSpawn(err);
     }

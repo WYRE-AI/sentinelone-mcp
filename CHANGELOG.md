@@ -9,10 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Serialize admission through reservation, eviction, port allocation and spawn. A start evicts only for its own reservation. Waiting starts wake when a busy child becomes idle.
-- Allocate the loopback port after the eviction victim exits. On Linux, verify the listener belongs to the child or a descendant before readiness and each forwarded request. Failed checks discard the child and return `502`. Without Linux procfs, log once to stderr and retain HTTP-only readiness.
+- Allocate the loopback port after the eviction victim exits. On Linux, verify the listener belongs to the child or a descendant before readiness and each forwarded request. Verification failures return `502`. Discard the child on readiness failure or ownership mismatch, but keep a warm child on procfs read errors and report the error code. Without Linux procfs, log once to stderr and retain HTTP-only readiness.
 - Enforce each caller's monotonic queue budget through port allocation until process launch. Expired callers get retryable `503` even when admission fails.
 - Release finished caller records immediately. When the last caller leaves before eviction, cancel the start and release its permit.
-- Wake waiting starts when a cached or retiring child exits. Failed children still count toward capacity until exit, and the wrapper retries SIGKILL while they remain alive.
+- Wake waiting starts when a cached or retiring child exits. Failed children count toward capacity while the wrapper retries SIGKILL until it observes exit. Any retiring child blocks further admission evictions, so unrelated tenants may receive `502` until exit or capacity opens.
 - Protect children from eviction during readiness handoff and exclude disconnected callers from the in-flight count.
 
 - Memory and CPU saturation on small containers (0.25 vCPU / 0.5Gi), including `purple-mcp` child startups that missed the 90 s ready timeout (WYREAI-2285).
@@ -28,7 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `MAX_CONCURRENT_SPAWNS` (default `1`) limits parallel startup after spawn. A retained child keeps its startup slot through the follow-up readiness wait.
 - `UPSTREAM_TIMEOUT_MS` (default `120000`) bounds each proxied request to a child. A timeout before response headers returns `504` (JSON-RPC `-32004`). The upstream fetch is aborted and the child released when the caller disconnects.
 - Idle-sweep eviction now escalates from SIGTERM to SIGKILL like capacity eviction, and keeps retrying SIGKILL on an evicted child that has not exited, so its slot is not held forever.
-- A caller that disconnects or runs out of budget before the wrapper signals a victim never causes a warm child to be evicted. Once signalled, eviction is irreversible. Even if all callers leave, the wrapper continues launching the replacement after the victim exits and caches it for retries.
+- A caller that disconnects or runs out of budget before the wrapper signals a victim never causes a warm child to be evicted. Once signalled, eviction continues. If no live caller remains after port allocation, skip the replacement and release the reserved slot.
 - A queued cold start shared by several callers for the same tenant is also dropped as soon as its last remaining caller disconnects, freeing its slot and its place in the queue.
 - `SPAWN_QUEUE_TIMEOUT_MS` (default `20000`) bounds each caller's wait through queueing, victim exit and port allocation until launch. When the budget runs out, the caller gets `503` with `Retry-After: 5` (JSON-RPC `-32005`, retryable).
 - Queued starts hold no tenant slot. A start reserves its slot during admission before signalling a warm child.
