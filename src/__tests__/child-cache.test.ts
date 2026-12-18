@@ -108,11 +108,13 @@ describe("tenant child cache", () => {
   let app: FastifyInstance;
   let evictIdleChildren: (now?: number) => void;
   let shutdownChildren: (signal: string) => void;
+  let queuedColdStartCount: () => number;
 
   beforeAll(async () => {
     const mod = await import("../app.js");
     evictIdleChildren = mod.evictIdleChildren;
     shutdownChildren = mod.shutdownChildren;
+    queuedColdStartCount = mod.queuedColdStartCount;
     app = mod.buildApp({ logger: false, s2sSecret: "" });
     await app.ready();
   });
@@ -667,9 +669,8 @@ writeFileSync(startupLog, "");
       await b1;
       // Let the server observe B1's disconnect before B2 leaves.
       await new Promise((r) => setTimeout(r, 300));
-      // B2 is still connected, so B stays queued and its slot stays charged.
-      const busy = await app.inject({ method: "GET", url: "/health" });
-      expect(busy.json().tenants).toBe(2);
+      // B2 is still connected, so B stays queued.
+      expect(queuedColdStartCount()).toBe(1);
 
       // The last caller for B leaves: B must leave the queue and free its slot.
       ac2.abort();
@@ -682,6 +683,7 @@ writeFileSync(startupLog, "");
         await new Promise((r) => setTimeout(r, 25));
       }
       expect(tenantsAfter).toBe(1);
+      expect(await waitFor(() => queuedColdStartCount() === 0, 3_000)).toBe(true);
 
       delete process.env.SPAWN_GATE;
       writeFileSync(gate, "serve");
@@ -806,10 +808,10 @@ writeFileSync(startupLog, "");
       // C arrives at capacity, reserves W, and queues behind A; then leaves.
       const ac = new AbortController();
       const c = send("tok-r-c", "https://r-c.sentinelone.net", ac.signal).catch(() => null);
-      await new Promise((r) => setTimeout(r, 300));
+      expect(await waitFor(() => queuedColdStartCount() === 1, 3_000)).toBe(true);
       ac.abort();
       await c;
-      await new Promise((r) => setTimeout(r, 200));
+      expect(await waitFor(() => queuedColdStartCount() === 0, 3_000)).toBe(true);
 
       delete process.env.SPAWN_GATE;
       writeFileSync(gate, "serve");
@@ -826,7 +828,7 @@ writeFileSync(startupLog, "");
       process.env.MAX_CONCURRENT_SPAWNS = "1";
       process.env.IDLE_EVICT_MS = "60000";
       process.env.SPAWN_DELAY_MS = "0";
-      process.env.SPAWN_QUEUE_TIMEOUT_MS = "600";
+      process.env.SPAWN_QUEUE_TIMEOUT_MS = "1500";
       const gate = gateFile("detach-");
       process.env.SPAWN_GATE = gate;
 
@@ -834,18 +836,25 @@ writeFileSync(startupLog, "");
       expect(await waitFor(() => pids().length === 1, 3_000)).toBe(true);
 
       const b1 = send("tok-d-b", "https://d-b.sentinelone.net").catch(() => null);
-      await new Promise((r) => setTimeout(r, 150));
+      expect(await waitFor(() => queuedColdStartCount() === 1, 3_000)).toBe(true);
+      // B2 joins B's queued start with a fresh budget of its own.
+      process.env.SPAWN_QUEUE_TIMEOUT_MS = "20000";
       const b2 = send("tok-d-b", "https://d-b.sentinelone.net").catch(() => null);
       const r1 = await b1;
       expect(r1?.status).toBe(503);
+      // B1 gave up, but B2 still needs the start: it stays queued.
+      expect(queuedColdStartCount()).toBe(1);
 
       delete process.env.SPAWN_GATE;
       writeFileSync(gate, "serve");
       expect((await a)?.status).toBe(200);
       const r2 = await b2;
-      // B2 may exceed its own budget if it waited behind A for longer.
-      expect([200, 503]).toContain(r2?.status);
+      expect(r2?.status).toBe(200);
       await r2?.text().catch(() => "");
+      await new Promise((r) => setTimeout(r, 200));
+      // Exactly one child was started for B.
+      expect(pids()).toHaveLength(2);
+      expect(await tenants()).toBe(2);
     }, 15_000);
   });
   it("computes cgroup-aware default MAX_CHILDREN", async () => {
