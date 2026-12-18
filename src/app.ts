@@ -89,8 +89,15 @@ function readCgroupMemoryLimitBytes(): number | null {
       if (Number.isFinite(n) && n > 0 && n < CGROUP_UNLIMITED_THRESHOLD) {
         return n;
       }
-    } catch {
-      // Not in a Linux cgroup or path unavailable.
+    } catch (err) {
+      // A missing file is expected off Linux or on the other cgroup version.
+      // Anything else (e.g. EACCES) is unexpected: log it, without credentials.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        process.stderr.write(
+          `[s1] could not read cgroup memory limit from ${path} (${code ?? String(err)}); using default MAX_CHILDREN ${DEFAULT_MAX_CHILDREN} unless MAX_CHILDREN is set\n`,
+        );
+      }
     }
   }
   return null;
@@ -123,6 +130,20 @@ function maxChildren(): number {
   return n;
 }
 
+// Upper bound on one proxied request to a purple-mcp child, from sending the
+// request until its response body has fully streamed back. Without it, a child
+// that never answers (or a client that stops reading a stream) keeps the
+// request's inFlight count above zero, so the child can never be evicted and,
+// with the small cgroup-derived cap, pins a tenant slot.
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 120_000;
+function upstreamTimeoutMs(): number {
+  const raw = process.env.UPSTREAM_TIMEOUT_MS;
+  if (raw == null || raw.trim() === "") return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  return n;
+}
+
 function maxConcurrentSpawns(): number {
   const raw = process.env.MAX_CONCURRENT_SPAWNS;
   if (raw == null || raw.trim() === "") return 1;
@@ -148,6 +169,16 @@ interface TenantChild {
 }
 
 const children = new Map<string, TenantChild>();
+/**
+ * Evicted children that have been signalled but whose exit is not yet
+ * observed. They keep counting toward MAX_CHILDREN (they still hold memory)
+ * until their 'exit' event fires.
+ */
+const retiring = new Set<TenantChild>();
+/** Slots charged against MAX_CHILDREN: cached children plus retiring ones. */
+function occupiedSlots(): number {
+  return children.size + retiring.size;
+}
 /** Set by shutdown so a spawn still in allocatePort does not outlive the process. */
 let shuttingDown = false;
 
@@ -232,7 +263,9 @@ async function waitForReady(
         body: JSON.stringify({ jsonrpc: "2.0", id: "ping", method: "ping" }),
         signal: AbortSignal.timeout(2000),
       });
-      await res.body?.cancel().catch(() => {});
+      await res.body?.cancel().catch((err: unknown) => {
+        process.stderr.write(`[s1] readiness probe body cancel failed on port ${port}: ${err}\n`);
+      });
       // 2xx, 4xx, 405, etc. all mean it's listening
       if (res.status > 0) return;
     } catch {
@@ -272,10 +305,11 @@ function signalChild(child: TenantChild, signal: NodeJS.Signals): boolean {
 /**
  * Terminate a child and wait for it to exit so its RSS (~160 MiB) is released
  * back to the OS before a replacement child allocates memory.
+ * Returns true only once the exit is observed (or the process never started).
  */
-async function terminateAndWait(child: TenantChild, graceMs = 2_000): Promise<void> {
+async function terminateAndWait(child: TenantChild, graceMs = 2_000): Promise<boolean> {
   const proc = child.proc;
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return true;
 
   const waitExit = (ms: number): Promise<boolean> =>
     new Promise((resolve) => {
@@ -296,11 +330,36 @@ async function terminateAndWait(child: TenantChild, graceMs = 2_000): Promise<vo
     });
 
   signalChild(child, "SIGTERM");
-  const exited = await waitExit(graceMs);
-  if (!exited) {
-    signalChild(child, "SIGKILL");
-    await waitExit(1_000);
-  }
+  if (await waitExit(graceMs)) return true;
+  signalChild(child, "SIGKILL");
+  return waitExit(1_000);
+}
+
+/** Keep a retiring child charged against the cap until it has exited. */
+function watchRetiringExit(child: TenantChild): void {
+  const proc = child.proc;
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  retiring.add(child);
+  proc.once("exit", () => retiring.delete(child));
+  if (proc.exitCode !== null || proc.signalCode !== null) retiring.delete(child);
+}
+
+/** Bounded wait for evicted children whose exit is not yet observed. */
+const RETIRING_WAIT_MS = 3_000;
+
+/** Resolve when any retiring child exits, or after ms. */
+function waitForAnyRetiringExit(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const procs = [...retiring].map((c) => c.proc).filter((p): p is ChildProcess => !!p);
+    const done = () => {
+      clearTimeout(timer);
+      for (const p of procs) p.off("exit", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    timer.unref();
+    for (const p of procs) p.once("exit", done);
+  });
 }
 
 function findLruIdleChild(): TenantChild | null {
@@ -337,7 +396,21 @@ function deferredReady(): {
  */
 async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantChild> {
   const credHash = hashCreds(token, baseUrl);
-  const existing = children.get(credHash);
+  let existing = children.get(credHash);
+  if (!existing && retiring.size > 0 && occupiedSlots() >= maxChildren()) {
+    // Evicted children that have not exited yet still hold their slots. Give
+    // them a bounded time to exit before deciding whether to evict or reject.
+    const deadline = Date.now() + RETIRING_WAIT_MS;
+    while (
+      retiring.size > 0 &&
+      occupiedSlots() >= maxChildren() &&
+      !children.has(credHash) &&
+      Date.now() < deadline
+    ) {
+      await waitForAnyRetiringExit(Math.max(1, deadline - Date.now()));
+    }
+    existing = children.get(credHash);
+  }
   if (existing) {
     existing.lastUsed = Date.now();
     existing.inFlight++;
@@ -359,8 +432,12 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
   // still starting or actively serving a request, reject with 502.
   const max = maxChildren();
   let victim: TenantChild | null = null;
-  if (children.size >= max) {
-    victim = findLruIdleChild();
+  // Retiring children (evicted, exit not yet observed) still count: they hold
+  // memory until they exit.
+  if (occupiedSlots() >= max) {
+    // If retiring children alone fill the budget, don't evict a live idle
+    // child on top of them; wait for those exits instead.
+    victim = retiring.size >= max ? null : findLruIdleChild();
     if (!victim) {
       throw new Error(
         `Tenant capacity limit reached (${max} concurrent SentinelOne tenants); try again shortly`,
@@ -389,9 +466,22 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
 
   let waitUntilReady: (() => Promise<void>) | undefined;
   let acquiredSpawnSlot = false;
+  // Set when a retained still-starting child takes over the spawn permit.
+  let spawnSlotHandedOff = false;
   try {
     if (victim) {
-      await terminateAndWait(victim);
+      // Never launch the replacement while the evicted child may still hold
+      // its memory. Keep the victim charged against the cap until it exits.
+      watchRetiringExit(victim);
+      if (!(await terminateAndWait(victim))) {
+        process.stderr.write(
+          `[s1:${victim.credHash}] evicted child did not exit after SIGKILL; refusing replacement for ${credHash}\n`,
+        );
+        throw new Error(
+          `Tenant capacity limit reached (${max} concurrent SentinelOne tenants): evicted child has not exited; try again shortly`,
+        );
+      }
+      retiring.delete(victim);
     }
     await acquireSpawnSlot();
     acquiredSpawnSlot = true;
@@ -414,13 +504,21 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
       child.ready = followUp.promise;
       pending.reject(err);
       process.stderr.write(`[s1:${credHash}] keeping still-starting child after ready timeout\n`);
-      void waitUntilReady().then(followUp.resolve, (followUpError) => {
-        followUp.reject(followUpError);
-        if (!signalChild(child, "SIGKILL")) {
-          process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
-        }
-        forgetChild(credHash, child);
-      });
+      // The child keeps starting, so it keeps its spawn permit until the
+      // follow-up wait ends (ready, exited, or second timeout + kill).
+      const handOff = acquiredSpawnSlot;
+      spawnSlotHandedOff = handOff;
+      void waitUntilReady()
+        .then(followUp.resolve, (followUpError) => {
+          followUp.reject(followUpError);
+          if (!signalChild(child, "SIGKILL")) {
+            process.stderr.write(`[s1:${credHash}] failed to kill child after spawn error\n`);
+          }
+          forgetChild(credHash, child);
+        })
+        .finally(() => {
+          if (handOff) releaseSpawnSlot();
+        });
       throw err;
     }
     pending.reject(err);
@@ -430,7 +528,7 @@ async function getOrSpawnChild(token: string, baseUrl: string): Promise<TenantCh
     forgetChild(credHash, child);
     throw err;
   } finally {
-    if (acquiredSpawnSlot) {
+    if (acquiredSpawnSlot && !spawnSlotHandedOff) {
       releaseSpawnSlot();
     }
   }
@@ -548,6 +646,8 @@ export function evictIdleChildren(now = Date.now()): void {
     // process is already gone). A late `exit` then cannot delete a replacement
     // that reserved this hash before the old process actually died.
     if (!signalChild(child, "SIGTERM")) continue;
+    // Charge the slot until the process actually exits.
+    watchRetiringExit(child);
     forgetChild(hash, child);
   }
 }
@@ -598,7 +698,7 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
   app.get("/health", async () => ({
     status: "ok",
-    tenants: children.size,
+    tenants: occupiedSlots(),
     maxTenants: maxChildren(),
   }));
 
@@ -646,10 +746,26 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
       };
     }
 
+    // Watch the client connection from before the child lookup, so a caller
+    // that disconnects while its child is starting or while the child has not
+    // yet sent response headers still releases this request's inFlight count
+    // and cancels the upstream fetch.
+    const upstreamAbort = new AbortController();
+    let clientGone = false;
+    let timedOut = false;
+    const onClientClose = () => {
+      if (reply.raw.writableEnded) return;
+      clientGone = true;
+      upstreamAbort.abort();
+    };
+    reply.raw.once("close", onClientClose);
+    if (reply.raw.destroyed) onClientClose();
+
     let child: TenantChild;
     try {
       child = await getOrSpawnChild(creds.token, creds.baseUrl);
     } catch (err) {
+      reply.raw.off("close", onClientClose);
       req.log.error({ err }, "failed to spawn purple-mcp child");
       reply.code(502);
       return {
@@ -670,6 +786,13 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
       child.lastUsed = Date.now();
     };
 
+    if (clientGone || reply.raw.destroyed) {
+      // Caller left while the child was being looked up or started.
+      releaseChild();
+      reply.raw.off("close", onClientClose);
+      return reply;
+    }
+
     child.lastUsed = Date.now();
 
     // Forward the request to the child's /mcp endpoint.
@@ -684,15 +807,34 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
     const body = req.body as Buffer | undefined;
 
-    let upstreamRes: Response;
-    try {
-      upstreamRes = await fetch(upstream, {
-        method: "POST",
-        headers: fwdHeaders,
-        body: body ? new Uint8Array(body) : undefined,
-      });
-    } catch (err) {
+    // One deadline covers the wait for response headers and the whole body
+    // stream. Aborting the signal also cancels the body stream.
+    const timeoutMs = upstreamTimeoutMs();
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      upstreamAbort.abort();
+    }, timeoutMs);
+    deadline.unref();
+
+    const failUpstream = (err: unknown) => {
       releaseChild();
+      clearTimeout(deadline);
+      if (clientGone || reply.raw.destroyed) {
+        // Nobody is left to read a response.
+        return reply;
+      }
+      if (timedOut) {
+        req.log.error({ timeoutMs }, "upstream request timed out");
+        reply.code(504);
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32004,
+            message: `SentinelOne MCP server did not finish responding within ${timeoutMs}ms`,
+          },
+        };
+      }
       req.log.error({ err }, "upstream fetch failed");
       reply.code(502);
       return {
@@ -703,6 +845,18 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
           message: `purple-mcp upstream unreachable: ${err instanceof Error ? err.message : String(err)}`,
         },
       };
+    };
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetch(upstream, {
+        method: "POST",
+        headers: fwdHeaders,
+        body: body ? new Uint8Array(body) : undefined,
+        signal: upstreamAbort.signal,
+      });
+    } catch (err) {
+      return failUpstream(err);
     }
 
     // Mirror upstream status + relevant headers, then stream the body.
@@ -723,19 +877,40 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
 
     if (!upstreamRes.body) {
       releaseChild();
+      clearTimeout(deadline);
       return reply.send();
     }
     // Stream the body through. Fastify accepts a Node Readable, so convert.
     try {
       const { Readable } = await import("node:stream");
       const nodeStream = Readable.fromWeb(upstreamRes.body as any);
-      nodeStream.once("end", releaseChild);
-      nodeStream.once("close", releaseChild);
-      nodeStream.once("error", releaseChild);
-      reply.raw.once("close", releaseChild);
+      const finish = () => {
+        releaseChild();
+        clearTimeout(deadline);
+      };
+      nodeStream.once("end", finish);
+      nodeStream.once("close", finish);
+      nodeStream.once("error", (err: Error) => {
+        finish();
+        if (timedOut) {
+          req.log.error({ timeoutMs }, "upstream response stream timed out");
+        } else if (!clientGone) {
+          req.log.error({ err }, "upstream response stream failed");
+        }
+        // Headers are already sent; end the client response.
+        if (!reply.raw.destroyed) reply.raw.destroy();
+      });
+      reply.raw.once("close", finish);
+      if (reply.raw.destroyed || clientGone) {
+        // Caller left before the stream was wired up.
+        upstreamAbort.abort();
+        finish();
+      }
       return reply.send(nodeStream);
     } catch (err) {
       releaseChild();
+      clearTimeout(deadline);
+      upstreamAbort.abort();
       throw err;
     }
   });
@@ -770,7 +945,7 @@ export async function startHttpServer(opts: { logger?: false } = {}): Promise<Fa
 export function shutdownChildren(signal: string): void {
   shuttingDown = true;
   process.stderr.write(`[s1] received ${signal}, shutting down\n`);
-  for (const [, child] of children) {
+  for (const child of [...children.values(), ...retiring]) {
     if (!child.proc) continue;
     if (!signalChild(child, "SIGTERM")) {
       process.stderr.write(`[s1:${child.credHash}] shutdown signal failed\n`);

@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Memory and CPU saturation on small containers (0.25 vCPU / 0.5Gi), including `purple-mcp` child startups that missed the 90 s ready timeout (WYREAI-2285).
+
+### Changed
+
+- `MAX_CHILDREN` now defaults from the container cgroup memory limit (`2` on `0.5Gi`, `4` on `1Gi`, up to `50`; `50` when unlimited or undetected) instead of a fixed `50`. An explicit `MAX_CHILDREN` still overrides it.
+- At capacity, the least-recently-used idle child (no in-flight requests) is evicted to make room for a new tenant, and the replacement is spawned only after the evicted child has exited. Evicted children count toward the cap until their exit is observed; if they do not exit within 3 s, or every child is starting or busy, the new tenant is rejected with `502` (`-32002`). Idle eviction skips children with in-flight requests.
+
+### Added
+
+- `MAX_CONCURRENT_SPAWNS` (default `1`) limits parallel `purple-mcp` cold starts. The slot is held until a child is ready, exits, or is killed, including a child kept after its first ready timeout.
+- `UPSTREAM_TIMEOUT_MS` (default `120000`) bounds each proxied request to a child. A timeout before response headers returns `504` (JSON-RPC `-32004`). The upstream fetch is aborted and the child released when the caller disconnects.
+
 ### Security
 
 - Bump vite to 8.4.3 (via lockfile refresh) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).
