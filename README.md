@@ -1,6 +1,6 @@
 # sentinelone-mcp
 
-Multitenant Streamable HTTP wrapper for [sentinel-one/purple-mcp](https://github.com/Sentinel-One/purple-mcp), built so the WYRE-AI MCP gateway can forward per-tenant SentinelOne credentials as HTTP headers.
+Multitenant Streamable HTTP wrapper for [sentinel-one/purple-mcp](https://github.com/Sentinel-One/purple-mcp), built so the [WYRE-AI MCP gateway](https://mcp.wyre.ai) can forward per-tenant SentinelOne credentials as HTTP headers.
 
 ## Why
 
