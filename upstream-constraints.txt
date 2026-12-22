@@ -3,6 +3,11 @@
 # the same inputs always build the same image. fastmcp (2.x -> 3.x) and
 # starlette (0.x -> 1.x) are deliberately left at upstream's locked versions:
 # those are major migrations that belong upstream.
+# opentelemetry-api is also left at upstream's locked 1.36.0: the locked
+# opentelemetry-sdk 1.36.0 and opentelemetry-semantic-conventions 0.57b0 require
+# opentelemetry-api==1.36.0, and logfire 4.3.0 caps opentelemetry-sdk<1.37.0, so
+# the OpenTelemetry stack can only move as a whole together with logfire, which
+# belongs upstream.
 # To bump: edit versions here and let the PR image build (smoke test) gate it.
 aiohttp==3.14.4
 anyio==4.14.2
@@ -15,7 +20,6 @@ jaraco.context==6.1.0
 mcp==1.30.0
 msgpack==1.2.3
 multidict==6.9.1
-opentelemetry-api==1.45.1
 protobuf==6.33.5
 pydantic-settings==2.14.2
 pyjwt==2.15.0

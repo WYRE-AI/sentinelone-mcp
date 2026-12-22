@@ -48,7 +48,8 @@
 # pins explicit newer versions that are installed over the locked venv. The
 # upstream ref is pinned to a commit SHA, so the image is reproducible; bump the
 # SHA and constraints together. fastmcp 2 -> 3 and starlette 0.x -> 1.x are NOT
-# bumped: major migrations belong upstream.
+# bumped: major migrations belong upstream. Neither is opentelemetry-api (see
+# upstream-constraints.txt). 'uv pip check' gates the overlaid venv.
 FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS upstream
 
 ENV PURPLE_MCP_REF=3984b7050638dbeab1dc86185a21f8b3d20b11f4 \
@@ -69,6 +70,9 @@ RUN git init -q /opt/purple-mcp \
  && uv pip install --python /opt/purple-mcp/.venv/bin/python \
       --constraint /opt/upstream-constraints.txt \
       -r /opt/upstream-constraints.txt
+# Fail the build if the overlay leaves the venv with unmet or conflicting
+# dependency requirements (the CLI smoke test alone does not catch that).
+RUN uv pip check --python /opt/purple-mcp/.venv/bin/python
 
 # ---- Stage 2: build the Node proxy ----
 FROM node:26-bookworm-slim AS proxy-build
