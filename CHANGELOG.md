@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `MAX_CHILDREN` now defaults from the container cgroup memory limit (`2` on `0.5Gi`, `4` on `1Gi`, up to `50`; `50` when unlimited or undetected) instead of a fixed `50`. An explicit `MAX_CHILDREN` still overrides it.
 - At capacity, the wrapper can evict the least-recently-used idle child. If all children are busy or starting, or an earlier eviction is still pending, admission waits up to 3 seconds for capacity. If no slot or eligible victim is available then, the request gets `502` (`-32002`). The replacement launches only after the victim exits, with a separate 3-second exit limit. Idle eviction skips children with in-flight requests.
+- Drop the `opentelemetry-api==1.45.1` pin from `upstream-constraints.txt`, so the container image installs upstream purple-mcp's locked `opentelemetry-api` 1.36.0 instead of 1.45.1. The 1.45.1 pin conflicted with the locked `opentelemetry-sdk` 1.36.0 and `opentelemetry-semantic-conventions` 0.57b0 (both require `opentelemetry-api==1.36.0`) and broke `logfire` 4.3.0 imports. The `opentelemetry-api` 1.36.0 CVEs stay open until upstream bumps logfire and OpenTelemetry together (WYREAI-2359).
+- Add a `RUN uv pip check` step to the `Dockerfile` upstream stage after the constraints overlay, so the image build fails when the overlaid purple-mcp venv has unmet or conflicting dependency requirements.
 
 ### Added
 
