@@ -1,6 +1,6 @@
 # sentinelone-mcp
 
-Multitenant Streamable HTTP wrapper for [sentinel-one/purple-mcp](https://github.com/Sentinel-One/purple-mcp), built so the [wyre-technology MCP gateway](https://github.com/wyre-technology/mcp-gateway) can forward per-tenant SentinelOne credentials as HTTP headers.
+Multitenant Streamable HTTP wrapper for [sentinel-one/purple-mcp](https://github.com/Sentinel-One/purple-mcp), built so the [WYRE-AI MCP gateway](https://mcp.wyre.ai) can forward per-tenant SentinelOne credentials as HTTP headers.
 
 ## Why
 
@@ -28,10 +28,27 @@ The result is a single container that the gateway can talk to like any other ven
 | `PURPLE_MCP_PYTHON` | `/opt/purple-mcp/.venv/bin/python` | Python interpreter from the upstream venv. |
 | `IDLE_EVICT_MS` | `3600000` | Idle tenant timeout (60 min). Longer keeps children warm and avoids repeated cold starts. |
 | `SPAWN_READY_TIMEOUT_MS` | `90000` | How long to wait for a child to start serving HTTP (90s). A still-starting child is kept after the first timeout so the next request can reuse it instead of killing and respawning it; a second timeout cleans it up. |
-| `MAX_CHILDREN` | `50` | Cap on distinct concurrent tenant children. A new-tenant spawn beyond the cap is rejected (`502`) rather than evicting an existing child. |
+| `MAX_CHILDREN` | cgroup-aware (`2` on `0.5Gi`, `4` on `1Gi`, up to `50`) | Cap on distinct concurrent tenant children. Defaults from the container's cgroup memory limit (~140 MiB wrapper reserve + ~180 MiB per child) so small containers do not OOM-thrash; falls back to `50` when unlimited. When at capacity, the least-recently-used idle child is evicted and the replacement is spawned only after that child has actually exited. Evicted children whose exit is not yet observed still count toward the cap; a new tenant waits up to 3 s for them to exit, and is rejected (`502`) if they have not exited or if all children are starting or serving requests. `GET /health` `tenants` counts evicted-but-not-yet-exited children too. |
+| `MAX_CONCURRENT_SPAWNS` | `1` | Maximum number of spawned children booting at once. Admission stays serial. Values above 1 let the next tenant enter admission as soon as the previous process has spawned. A child kept after its first readiness timeout holds its startup slot through the follow-up wait. |
+| `UPSTREAM_TIMEOUT_MS` | `120000` | Maximum time for one proxied `/mcp` request to a `purple-mcp` child, from sending it until its response has fully streamed back (120 s). On timeout before response headers the caller gets `504` (JSON-RPC `-32004`); a stream that exceeds it is cut off. The upstream fetch is also aborted, and the child marked idle again, when the caller disconnects, including before response headers arrive. Invalid values fall back to the default. |
+| `MAX_PENDING_COLD_STARTS` | `MAX_CHILDREN + 8` | Maximum distinct tenants waiting to enter admission. A full queue rejects new tenants with retryable `503`. Invalid or nonpositive values use the default. |
+| `MAX_QUEUED_CALLERS_PER_TENANT` | `8` | Maximum live callers sharing one queued or admitting start, including its first caller. Excess callers immediately get `503` with `Retry-After: 5` and JSON-RPC `-32005`. Only positive integers are valid. Other values use the default. Values above `64` are capped at `64`. |
+| `SPAWN_QUEUE_TIMEOUT_MS` | `20000` | Monotonic budget per caller until process launch, including queue time, eviction waits and port allocation. Expired callers get `503` with `Retry-After: 5` and JSON-RPC `-32005` (`data.retryable: true`). Invalid values use the default. Values above `60000` are capped at `60000`. |
 | `LOG_LEVEL` | `info` | Fastify log level. Startup refusals and the insecure-dev warning go to stderr and are not filtered by this level. |
 
 Copy [`.env.example`](.env.example). Leave `CONDUIT_S2S_SECRET` empty in that file; put a real value only in an uncommitted `.env` or the process environment.
+
+### Cold starts and listener ownership
+
+The wrapper admits one tenant at a time. It reserves a slot, waits for any eviction victim to exit, then allocates a loopback port and spawns the child. The wrapper checks for live callers before signalling a victim and again just before launch. Once signalled, eviction continues even if every caller disconnects or times out. If no live caller remains after port allocation, the wrapper skips the replacement and releases the reserved slot.
+
+The two queue limits bound the number of callers waiting for launch to `(MAX_PENDING_COLD_STARTS + 1) × MAX_QUEUED_CALLERS_PER_TENANT`, including the tenant in admission. Finished callers release their places immediately.
+
+On Linux, before marking a child ready and before forwarding each request, the wrapper checks that the loopback listener belongs to the child PID or a descendant. It matches the socket inode in `/proc/net/tcp` or `/proc/net/tcp6` against process file descriptors. Any verification failure blocks forwarding and returns `502`. The wrapper discards the child if verification fails during readiness or ownership no longer matches. If a procfs read fails, the wrapper logs the error code and path server-side and returns a generic listener check message to the client. It keeps a warm child for a later request. Without Linux procfs, the wrapper logs one warning to stderr and relies on HTTP readiness alone.
+
+**Accepted tradeoffs**
+
+A failed child stays in the retiring set and counts toward capacity until the wrapper observes its exit. This prevents undercounting live processes. The wrapper retries `SIGKILL` until exit. While any child is retiring, admission will not evict another warm idle child. Unrelated tenants may receive `502` until the wrapper observes the exit or capacity opens.
 
 ## Request headers
 
@@ -44,6 +61,8 @@ This server is gateway mode. It does not read `PURPLEMCP_CONSOLE_TOKEN` or `PURP
 | `X-S1-Console-URL` | `PURPLEMCP_CONSOLE_BASE_URL` passed to that request's child (e.g. `https://yourtenant.sentinelone.net`). Catalog `headerMapping` name. |
 | `x-purplemcp-token` | Legacy alias for the API token. |
 | `x-purplemcp-base-url` | Legacy alias for the console URL. |
+
+Console URLs from `X-S1-Console-URL` or `x-purplemcp-base-url` have surrounding whitespace and trailing slashes stripped before being passed to purple-mcp.
 
 ### X-Gateway-S2S
 
